@@ -126,8 +126,12 @@ enum Commands {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     tracing_subscriber::fmt::init();
-    dotenvy::dotenv().ok();
-    dotenvy::from_path("/etc/hostable/.env").ok();
+    if let Some(config) = env::var_os("HOSTABLE_CONFIG_FILE") {
+        dotenvy::from_path(config)?;
+    } else {
+        dotenvy::dotenv().ok();
+        dotenvy::from_path("/etc/hostable/.env").ok();
+    }
 
     match &cli.command {
         Commands::Start => {
@@ -161,13 +165,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let deployment_lock = Arc::new(tokio::sync::Semaphore::new(1));
 
             // Startup cache hygiene: prune stale temporary artifacts older than 1 hour
-            let cache_path = std::path::PathBuf::from("/cache");
-            if cache_path.exists() {
-                oci::prune_stale_cache_files(&cache_path, 3600);
+            let cache_path = if env::var_os("HOSTABLE_DATA_DIR").is_some() {
+                runtime::data_dir().join("cache")
+            } else if std::path::Path::new("/cache").exists() {
+                PathBuf::from("/cache")
             } else {
-                let local_cache = std::path::PathBuf::from("./cache");
-                oci::prune_stale_cache_files(&local_cache, 3600);
-            }
+                PathBuf::from("./cache")
+            };
+            oci::prune_stale_cache_files(&cache_path, 3600);
 
             let shared_state = Arc::new(AppState {
                 proxmox: proxmox_client,

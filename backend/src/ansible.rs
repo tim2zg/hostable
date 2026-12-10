@@ -369,6 +369,13 @@ async fn deploy_mode(
             "Checking resources, storage and network",
         )
         .await?;
+    if params.expose_secureweb {
+        let domain = params
+            .secureweb_domain
+            .as_deref()
+            .ok_or("Missing ingress domain")?;
+        state.secureweb.check_new_domain(domain).await?;
+    }
     let resources = state.proxmox.get_cluster_resources().await?;
     let metadata = state.db.as_ref().ok_or("Metadata unavailable")?;
     let mut reserved = std::collections::HashSet::new();
@@ -635,7 +642,6 @@ async fn deploy_mode(
     let db = state.db.as_ref().ok_or("Platform database unavailable")?;
     db.put_record("container", &params.vmid.to_string(), &json!({"id": params.vmid, "node": node, "name": params.hostname, "image": params.image, "volumes": params.mountpoints, "ip": ip, "created_at": crate::runtime::now(), "task_id": task})).await?;
     crate::workloads::check_health(&ip, &params.health).await?;
-    crate::workloads::mark_ready(state, params.vmid, &ip).await?;
     if params.expose_secureweb {
         state
             .ansible
@@ -648,7 +654,7 @@ async fn deploy_mode(
             .await?;
         state
             .secureweb
-            .register_route(crate::secureweb::SecureWebRoute {
+            .create_route(crate::secureweb::SecureWebRoute {
                 domain: params.secureweb_domain.clone().ok_or("Domain missing")?,
                 target_ip: ip.clone(),
                 target_port: params.app_port.unwrap_or(80),
@@ -659,6 +665,7 @@ async fn deploy_mode(
             })
             .await?;
     }
+    crate::workloads::mark_ready(state, params.vmid, &ip).await?;
     let _ = std::fs::remove_dir(&cache);
     Ok(DeploymentResult {
         node,

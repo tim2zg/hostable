@@ -1283,12 +1283,11 @@ pub async fn recover(
                     start(&s, &node, p.vmid).await?;
                     let w = load(&s, &p.vmid.to_string()).await?;
                     let ip = ready(&s, &w, p.vmid).await?;
-                    mark_ready(&s, p.vmid, &ip).await?;
                     if p.expose_secureweb {
                         s.secureweb
-                            .register_route(crate::secureweb::SecureWebRoute {
+                            .recover_route(crate::secureweb::SecureWebRoute {
                                 domain: p.secureweb_domain.clone().ok_or("Missing domain")?,
-                                target_ip: ip,
+                                target_ip: ip.clone(),
                                 target_port: p.app_port.unwrap_or(80),
                                 service_name: p.hostname.clone(),
                                 vmid: p.vmid,
@@ -1297,6 +1296,7 @@ pub async fn recover(
                             })
                             .await?;
                     }
+                    mark_ready(&s, p.vmid, &ip).await?;
                 } else {
                     crate::ansible::deploy(&s, &copy, &mut p).await?;
                 }

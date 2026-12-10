@@ -180,8 +180,89 @@ class API(unittest.TestCase):
         req['ip_address']='192.168.1.30/24'; req['allowed_cidrs']=['192.168.1.0/99']; self.assertEqual(self.request('/databases','POST',req)[0],400)
     def test_gateway_failure_is_visible(self):
         status,data=self.request('/secureweb/status'); self.assertEqual(status,200); self.assertFalse(data['connected']); self.assertEqual(data['active_routes'],0)
+        self.assertFalse(data['configured'])
+        self.assertEqual(data['routes_source'], 'unavailable')
         self.assertGreaterEqual(self.request('/secureweb/routes','POST',{'domain':'web.example.com','target_ip':'192.168.1.1','target_port':80,'service_name':'web','vmid':101,'mode':'https'})[0],400)
         self.assertEqual(self.request('/secureweb/routes')[1],[])
+
+    def test_gateway_reports_last_confirmed_inventory_after_auth_failure(self):
+        route = {'domain':'web.example.com','target_ip':'192.168.1.2','target_port':80,'service_name':'web','vmid':101,'mode':'https'}
+
+        class Gateway(BaseHTTPRequestHandler):
+            reject_routes = False
+            redirect_routes = False
+            followed_redirect = False
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path == '/control/api/health':
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if self.path == '/relocated':
+                    Gateway.followed_redirect = True
+                if self.path == '/control/api/routes' and self.redirect_routes:
+                    self.send_response(307)
+                    self.send_header('Location', '/relocated')
+                    self.end_headers()
+                    return
+                authorized = self.headers.get('Authorization') == 'Bearer fixture-gateway-token'
+                if self.path != '/control/api/routes' or not authorized or self.reject_routes:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type','application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps([route]).encode())
+
+        upstream = ThreadingHTTPServer(('127.0.0.1',0),Gateway)
+        self.addCleanup(upstream.server_close)
+        threading.Thread(target=upstream.serve_forever,daemon=True).start()
+        self.addCleanup(upstream.shutdown)
+        self.addCleanup(self.restart_server, self.env)
+        token = pathlib.Path(self.temp.name, 'gateway-token')
+        token.write_text('fixture-gateway-token\n')
+        token.chmod(0o600)
+        url = f'http://127.0.0.1:{upstream.server_port}/control'
+        env = dict(self.env, SECUREWEB_GATEWAY_URL=url, SECUREWEB_GATEWAY_TOKEN_FILE=str(token),
+                   HTTP_PROXY='http://127.0.0.1:1', http_proxy='http://127.0.0.1:1', NO_PROXY='', no_proxy='')
+        self.restart_server(env)
+        live = self.request('/secureweb/status')[1]
+        self.assertTrue(live['connected'], live['problem'])
+        self.assertEqual(live['routes_source'], 'live')
+        self.assertEqual(live['active_routes'], 1)
+        self.assertEqual(live['routes'][0]['domain'], route['domain'])
+
+        def assert_preflight_failure(domain, expected):
+            before = len(Proxmox.calls)
+            status,result = self.request('/ansible/deploy','POST',{
+                'hostname':'check-ingress', 'image':'nginx:1.28-alpine',
+                'expose_secureweb':True, 'secureweb_domain':domain,
+            })
+            self.assertEqual(status, 202)
+            job = self.wait_job(result['task_id'])
+            self.assertEqual(job['status'], 'failed')
+            self.assertIn(expected, job['events'][-1]['message'])
+            self.assertFalse(any(method == 'POST' for method,_ in Proxmox.calls[before:]))
+
+        assert_preflight_failure('WEB.example.com', 'already has a route')
+        Gateway.reject_routes = True
+        self.restart_server(env)
+        cached = self.request('/secureweb/status')[1]
+        self.assertTrue(cached['configured'])
+        self.assertFalse(cached['connected'])
+        self.assertEqual(cached['routes_source'], 'cached')
+        self.assertEqual(cached['active_routes'], 0)
+        self.assertEqual(cached['routes'], live['routes'])
+        self.assertIn('authentication', cached['problem'])
+        self.assertNotIn('fixture-gateway-token', str(cached))
+
+        assert_preflight_failure('check.example.org', 'authentication')
+        Gateway.redirect_routes = True
+        redirect = self.request('/secureweb/status')[1]
+        self.assertIn('redirected', redirect['problem'])
+        self.assertFalse(Gateway.followed_redirect)
+
     def test_deployment_failure_is_a_durable_failed_job(self):
         Proxmox.task_exit='injected create failure'
         status,data=self.request('/ansible/deploy','POST',{'hostname':'new-web','node':'beta','ostemplate':'local:vztmpl/debian-12-standard_test_amd64.tar.zst','storage_pool':'disk','net_bridge':'vmbr0','ip_address':'192.168.50.103/24'})

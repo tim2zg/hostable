@@ -4,6 +4,16 @@ Hostable is a Proxmox LXC container platform with a Rust API and an embedded Sve
 
 The local implementation includes OCI conversion, managed image replacement and rollback, guest package/script updates, durable operation recovery, health/log views, PostgreSQL hosting, encrypted backups and restore verification. Live Proxmox installation and database acceptance checks are still required before production use. See [BUILD_PLAN.md](BUILD_PLAN.md) for implementation status and remaining release gates.
 
+## Try Hostable with SecureWeb
+
+With the matching SecureWeb checkout next to Hostable and the build prerequisites below, run this from Hostable:
+
+```sh
+python3 scripts/secureweb.py demo --secureweb ../secureWeb
+```
+
+The demo starts both services on loopback, uses a disposable Proxmox fixture and checks that Hostable can manage a route. Open the dashboard at the address it prints, sign in, and choose **SecureWeb Gateway**. For a permanent connection to your guests, follow the [setup guide](docs/SECUREWEB.md).
+
 ## Build and run locally
 
 Prerequisites: Rust 1.88, Node 22.21.1, npm, Python 3 and OpenSSL for the local API/TLS registry tests. On Windows, the tests can use OpenSSL bundled with Git for Windows. Linux deployment additionally needs Ansible, SSH and PostgreSQL client tools. Use a pg_dump/pg_restore major version at least as new as the hosted server.
@@ -173,7 +183,7 @@ Replace `update_OPERATION_ID` with that operation's actual directory. Recovery r
 
 ## Optional gateway
 
-Set `SECUREWEB_GATEWAY_URL` and, if required, `SECUREWEB_GATEWAY_TOKEN` for an external gateway implementing GET `/api/health`, GET/POST `/api/routes` and DELETE `/api/routes/{domain}`. No fallback gateway is created. Upstream failures are returned, desired and confirmed routes are persisted, and disconnected state is visible. HTTPS certificates, DNS, firewalling and external routing must be configured and verified on that gateway; Hostable does not assert end-to-end or post-quantum encryption from a health response.
+Hostable uses the authenticated management listener to register a guest's public hostname and private HTTP upstream. Set `SECUREWEB_GATEWAY_URL` and `SECUREWEB_GATEWAY_TOKEN_FILE` or use the configuration generator. Existing gateways can continue using `SECUREWEB_GATEWAY_TOKEN`. Configure public DNS and TLS at your edge. The [setup guide](docs/SECUREWEB.md) covers both listeners, persistent routes and connection diagnostics.
 
 ## Verification and release gates
 
