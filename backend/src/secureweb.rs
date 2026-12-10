@@ -57,6 +57,18 @@ pub struct SecureWebClient {
 
 impl SecureWebClient {
     pub fn new(db: Arc<crate::db::DbBackend>) -> Self {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(path) = env::var_os("SECUREWEB_GATEWAY_CA_CERT") {
+            match std::fs::read(path)
+                .map_err(|_| ())
+                .and_then(|pem| reqwest::Certificate::from_pem(&pem).map_err(|_| ()))
+            {
+                Ok(cert) => builder = builder.add_root_certificate(cert),
+                Err(_) => tracing::error!("Invalid SECUREWEB_GATEWAY_CA_CERT"),
+            }
+        }
         Self {
             gateway_url: env::var("SECUREWEB_GATEWAY_URL")
                 .unwrap_or_default()
@@ -64,10 +76,7 @@ impl SecureWebClient {
                 .into(),
             token: env::var("SECUREWEB_GATEWAY_TOKEN").unwrap_or_default(),
             db,
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(8))
-                .build()
-                .expect("Gateway HTTP client"),
+            client: builder.build().expect("Gateway HTTP client"),
         }
     }
     fn request(
@@ -79,11 +88,18 @@ impl SecureWebClient {
             return Err("Configure SECUREWEB_GATEWAY_URL before adding ingress".into());
         }
         let url = reqwest::Url::parse(&self.gateway_url).map_err(|_| "Invalid gateway URL")?;
-        if !matches!(url.scheme(), "https" | "http")
+        let loopback = matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        );
+        if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            return Err("Invalid gateway URL".into());
+            return Err(
+                "Gateway URL must use HTTPS (loopback HTTP is allowed) without URL credentials"
+                    .into(),
+            );
         }
         let mut request = self
             .client

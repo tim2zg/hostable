@@ -1,3 +1,6 @@
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public data?: any) { super(message); this.name='ApiError'; }
+}
 export function getToken(): string | null {
   return localStorage.getItem('hostable_token');
 }
@@ -7,11 +10,12 @@ export function websocketUrl(path: string): string {
   url.searchParams.set('token', getToken() || '');
   return url.toString();
 }
-async function request(path: string, method = 'GET', body?: unknown) {
+async function request(path: string, method = 'GET', body?: unknown, extraHeaders: Record<string,string> = {}) {
   const res = await fetch('/api' + path, {
     method,
     headers: {
       Authorization: 'Bearer ' + getToken(),
+      ...extraHeaders,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -25,12 +29,12 @@ async function request(path: string, method = 'GET', body?: unknown) {
   let data: any;
   try { data = JSON.parse(text); } catch { data = null; }
   if (!res.ok || data?.status === 'error') {
-    throw new Error(data?.error || data?.message || text || 'Request failed (' + res.status + ')');
+    throw new ApiError(res.status, data?.error || data?.message || text || 'Request failed (' + res.status + ')', data);
   }
   if (data === null) throw new Error('The server returned an invalid response');
   return data;
 }
 export const apiGet = (path: string) => request(path);
-export const apiPost = (path: string, body: unknown) => request(path, 'POST', body);
+export const apiPost = (path: string, body: unknown, headers: Record<string,string> = {}) => request(path, 'POST', body, headers);
 export const apiPut = (path: string, body: unknown) => request(path, 'PUT', body);
 export const apiDelete = (path: string) => request(path, 'DELETE');

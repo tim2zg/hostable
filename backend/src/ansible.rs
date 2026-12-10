@@ -5,12 +5,67 @@ use axum::{
         Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
+
+struct GeneratedTemplateGuard {
+    proxmox: crate::proxmox::ProxmoxClient,
+    node: String,
+    storage: String,
+    filename: String,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl GeneratedTemplateGuard {
+    fn new(
+        proxmox: crate::proxmox::ProxmoxClient,
+        node: &str,
+        storage: &str,
+        filename: &str,
+    ) -> Self {
+        Self {
+            proxmox,
+            node: node.into(),
+            storage: storage.into(),
+            filename: filename.into(),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+    fn disarm(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for GeneratedTemplateGuard {
+    fn drop(&mut self) {
+        if !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let proxmox = self.proxmox.clone();
+        let (node, storage, filename) = (
+            self.node.clone(),
+            self.storage.clone(),
+            self.filename.clone(),
+        );
+        handle.spawn(async move {
+            match proxmox.delete_template(&node, &storage, &filename).await {
+                Ok(()) => tracing::info!("Deleted generated template {}", filename),
+                Err(e) => tracing::error!(
+                    "Failed to delete generated template {}: {}. Remove it from Proxmox storage manually.",
+                    filename,
+                    e
+                ),
+            }
+        });
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountPointParam {
@@ -418,32 +473,7 @@ async fn deploy_mode(
         ));
     }
     crate::workloads::save_request(state, task, params).await?;
-    state
-        .proxmox
-        .validate_storage(&node, &params.storage_pool, "rootdir")
-        .await?;
-    if params.ostemplate.is_none() {
-        state
-            .proxmox
-            .validate_storage(&node, &params.template_storage, "vztmpl")
-            .await?;
-    }
-    for mp in &params.mountpoints {
-        if let Some(storage) = &mp.storage {
-            state
-                .proxmox
-                .validate_storage(&node, storage, "rootdir")
-                .await?;
-        }
-    }
-    if !state
-        .proxmox
-        .get_network_bridges(&node)
-        .await?
-        .contains(&params.net_bridge)
-    {
-        return Err("Selected network bridge is unavailable on this node".into());
-    }
+    crate::deployment_preview::infrastructure(state, params).await?;
     let mut extra = HashMap::new();
     if let Some(database_id) = &params.database_id {
         let uri = crate::databases::application_uri(state, database_id).await?;
@@ -496,6 +526,24 @@ async fn deploy_mode(
         state.proxmox.wait_response_task(&node, upload).await?;
         let _ = std::fs::remove_file(&archive);
         format!("{}:vztmpl/{}", params.template_storage, filename)
+    };
+    let generated_template = if params.ostemplate.is_none() {
+        let filename = template
+            .split(":vztmpl/")
+            .nth(1)
+            .ok_or("Invalid generated template")?
+            .to_string();
+        Some((
+            filename.clone(),
+            GeneratedTemplateGuard::new(
+                state.proxmox.clone(),
+                &node,
+                &params.template_storage,
+                &filename,
+            ),
+        ))
+    } else {
+        None
     };
     state.ansible.check_cancel(task).await?;
     let iface = params
@@ -553,12 +601,13 @@ async fn deploy_mode(
     let db = state.db.as_ref().ok_or("Platform database unavailable")?;
     db.put_record("container", &params.vmid.to_string(), &json!({"id":params.vmid,"node":node,"name":params.hostname,"image":params.image,"volumes":params.mountpoints,"task_id":task,"status":"created"})).await?;
     crate::workloads::register(state, task, params, &node, start).await?;
-    if params.ostemplate.is_none() {
-        let filename = template
-            .split(":vztmpl/")
-            .nth(1)
-            .ok_or("Invalid generated template")?;
-        state.proxmox.delete_template(&node,&params.template_storage,filename).await.map_err(|_| "Container was created, but temporary template deletion failed. Remove the generated template from Proxmox storage before retrying.".to_string())?;
+    if let Some((filename, guard)) = &generated_template {
+        state
+            .proxmox
+            .delete_template(&node, &params.template_storage, filename)
+            .await
+            .map_err(|_| "Container was created, but temporary template deletion failed. Remove the generated template from Proxmox storage before retrying.".to_string())?;
+        guard.disarm();
     }
     if !start {
         return Ok(DeploymentResult {
@@ -670,6 +719,7 @@ async fn deploy_mode(
 pub async fn trigger_deploy_handler(
     _auth: crate::RequireAuth,
     State(state): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
     Json(params): Json<AnsibleDeployParams>,
 ) -> Response {
     if let Err(error) = validate_deploy_params(&params) {
@@ -679,35 +729,92 @@ pub async fn trigger_deploy_handler(
         )
             .into_response();
     }
-    let task = match state.ansible.create("deploy", &params.hostname).await {
+    let key=match headers.get("Idempotency-Key").map(|v|v.to_str()) {
+        Some(Ok(k)) if !k.is_empty() && k.len()<=128 && k.bytes().all(|c|c.is_ascii_alphanumeric()||b"._-".contains(&c))=>Some(k),
+        None=>None,
+        _=>return (StatusCode::BAD_REQUEST,Json(json!({"error":"Idempotency-Key must be 1–128 letters, numbers, dots, underscores or hyphens"}))).into_response(),
+    };
+    use sha2::Digest;
+    let canonical = serde_json::to_value(&params).expect("Deployment serialization");
+    let hash = hex::encode(sha2::Sha256::digest(canonical.to_string().as_bytes()));
+    let (task, created) = match state
+        .ansible
+        .create_deployment(&params.hostname, key, &hash)
+        .await
+    {
         Ok(t) => t,
         Err(e) => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                if e.starts_with("Idempotency key") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
                 Json(json!({"status":"error","error":e})),
             )
                 .into_response();
         }
     };
-    let id = task.clone();
-    tokio::spawn(async move {
-        execute_deployment(state, id, params).await;
-    });
+    let status = if created {
+        let id = task.clone();
+        tokio::spawn(async move {
+            execute_deployment(state, id, params).await;
+        });
+        "queued".to_string()
+    } else {
+        match state.ansible.try_get(&task).await{
+            Ok(Some(job))=>job.status,
+            Ok(None)=>return (StatusCode::GONE,Json(json!({"error":"The original operation history has expired; this request will not be deployed again","task_id":task}))).into_response(),
+            Err(e)=>{tracing::error!("Cannot resolve deployment request: {}",e);return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"error":"Job metadata is temporarily unavailable; retry with the same request key","task_id":task}))).into_response();}
+        }
+    };
     (
         StatusCode::ACCEPTED,
-        Json(json!({"task_id":task,"status":"queued"})),
+        Json(json!({"task_id":task,"status":status,"replayed":!created})),
     )
         .into_response()
+}
+pub async fn deployment_request(
+    _auth: crate::RequireAuth,
+    State(s): State<Arc<crate::AppState>>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let id =
+        s.db.as_ref()
+            .ok_or((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Metadata unavailable".into(),
+            ))?
+            .deploy_request(&key)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .ok_or((
+                StatusCode::NOT_FOUND,
+                "No deployment recorded for this request key".into(),
+            ))?;
+    Ok(Json(json!({"task_id":id})))
 }
 pub async fn get_task_events_handler(
     _auth: crate::RequireAuth,
     State(state): State<Arc<crate::AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    if state.ansible.get(&id).await.is_none() {
+    if state
+        .ansible
+        .try_get(&id)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
+        .is_none()
+    {
         return Err((StatusCode::NOT_FOUND, "Unknown job".into()));
     }
-    Ok(Json(json!(state.ansible.get_events(&id).await)))
+    Ok(Json(json!(
+        state
+            .ansible
+            .get_events(&id)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
+    )))
 }
 pub async fn ws_task_stream_handler(
     _auth: crate::RequireAuth,
@@ -715,15 +822,30 @@ pub async fn ws_task_stream_handler(
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if state.ansible.get(&id).await.is_none() {
-        return (StatusCode::NOT_FOUND, "Unknown job").into_response();
+    match state.ansible.try_get(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return (StatusCode::NOT_FOUND, "Unknown job").into_response(),
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Job metadata is temporarily unavailable",
+            )
+                .into_response();
+        }
     }
     ws.on_upgrade(move |socket| handle_task_ws(socket, id, state.ansible.clone()))
 }
 async fn handle_task_ws(mut socket: WebSocket, id: String, engine: Arc<AnsibleEngine>) {
     let mut receiver = engine.subscribe();
     let mut last = 0;
-    for event in engine.get_events(&id).await {
+    let events = match engine.get_events(&id).await {
+        Ok(events) => events,
+        Err(e) => {
+            tracing::error!("Cannot replay events for job {}: {}", id, e);
+            return;
+        }
+    };
+    for event in events {
         last = event.sequence;
         if socket
             .send(Message::Text(json!(event).to_string().into()))
@@ -762,9 +884,14 @@ async fn handle_task_ws(mut socket: WebSocket, id: String, engine: Arc<AnsibleEn
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                for event in engine
-                    .get_events(&id)
-                    .await
+                let replay = match engine.get_events(&id).await {
+                    Ok(events) => events,
+                    Err(e) => {
+                        tracing::error!("Cannot replay events for job {}: {}", id, e);
+                        break;
+                    }
+                };
+                for event in replay
                     .into_iter()
                     .filter(|e| e.sequence > last)
                     .collect::<Vec<_>>()

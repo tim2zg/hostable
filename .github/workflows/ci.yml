@@ -1,6 +1,8 @@
 name: Validate
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_call:
 jobs:
   checks:
@@ -17,18 +19,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.88.0'
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
       - run: sudo apt-get update && sudo apt-get install -y liblzma-dev libssl-dev pkg-config ansible postgresql-client gnupg openssl
       - run: cargo fmt --manifest-path backend/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D clippy::correctness
       - run: cargo test --locked --manifest-path backend/Cargo.toml
       - run: cargo build --locked --manifest-path backend/Cargo.toml
       - run: python3 -m unittest discover -s tests -v
       - run: bash -n install.sh install_in_lxc.sh scripts/backup-manager.sh scripts/restore-manager.sh
       - run: python3 -m py_compile scripts/update_manager.py
-      - run: ansible-playbook --syntax-check -i localhost, ansible/playbooks/database.yml && ansible-playbook --syntax-check -i localhost, ansible/playbooks/certificate.yml
+      - run: ansible-playbook --syntax-check -i localhost, ansible/playbooks/database.yml && ansible-playbook --syntax-check -i localhost, ansible/playbooks/certificate.yml && ansible-playbook --syntax-check -i localhost, ansible/playbooks/deploy_lxc.yml
         env:
           ANSIBLE_ROLES_PATH: ansible/roles
 

@@ -82,10 +82,13 @@ fn canonical(mut value: serde_json::Value) -> Result<crate::ansible::AnsibleDepl
 pub async fn deploy_lxc_endpoint(
     auth: crate::RequireAuth,
     state: axum::extract::State<std::sync::Arc<crate::AppState>>,
+    headers: axum::http::HeaderMap,
     Json(value): Json<serde_json::Value>,
 ) -> axum::response::Response {
     match canonical(value) {
-        Ok(params) => crate::ansible::trigger_deploy_handler(auth, state, Json(params)).await,
+        Ok(params) => {
+            crate::ansible::trigger_deploy_handler(auth, state, headers, Json(params)).await
+        }
         Err(error) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"status":"error","error":error})),
@@ -96,9 +99,10 @@ pub async fn deploy_lxc_endpoint(
 pub async fn deploy_stack_endpoint(
     auth: crate::RequireAuth,
     state: axum::extract::State<std::sync::Arc<crate::AppState>>,
+    headers: axum::http::HeaderMap,
     value: Json<serde_json::Value>,
 ) -> axum::response::Response {
-    deploy_lxc_endpoint(auth, state, value).await
+    deploy_lxc_endpoint(auth, state, headers, value).await
 }
 
 pub fn convert_dockerfile_to_distrobuilder(dockerfile: &str) -> String {

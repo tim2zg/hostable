@@ -186,6 +186,51 @@ impl OciImageRef {
 }
 
 impl OciExtractor {
+    pub async fn inspect_image(&self, image: &str) -> Result<serde_json::Value, String> {
+        let pinned = self.resolved_image(image).await?;
+        let img = OciImageRef::parse(&pinned)?;
+        let token = self.fetch_token(&img).await.map_err(|e| e.to_string())?;
+        let response=self.client.get(format!("https://{}/v2/{}/manifests/{}",img.registry,img.repository,img.tag)).header(ACCEPT,"application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json").bearer_auth(&token).send().await.map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
+        let manifest: SingleManifest = manifest_json(response, Some(&img.tag))
+            .await
+            .map_err(|e| e.to_string())?;
+        if manifest
+            .layers
+            .iter()
+            .any(|l| !l.media_type.ends_with(".gzip") && !l.media_type.ends_with("+gzip"))
+        {
+            return Err("Only gzip-compressed OCI layers are supported".into());
+        }
+        let response = self
+            .client
+            .get(format!(
+                "https://{}/v2/{}/blobs/{}",
+                img.registry, img.repository, manifest.config.digest
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let config: serde_json::Value = manifest_json(response, Some(&manifest.config.digest))
+            .await
+            .map_err(|e| e.to_string())?;
+        let user = config["config"]["User"].as_str().unwrap_or("");
+        if !["", "0", "root", "0:0", "root:root"].contains(&user) {
+            return Err("Non-root OCI User is unsupported; choose a compatible recipe".into());
+        }
+        if config["architecture"]
+            .as_str()
+            .is_some_and(|a| a != "amd64")
+            || config["os"].as_str().is_some_and(|a| a != "linux")
+        {
+            return Err("Only Linux amd64 images are supported".into());
+        }
+        Ok(
+            serde_json::json!({"resolved_image":pinned,"layers":manifest.layers.len(),"user":if user.is_empty(){"root"}else{user}}),
+        )
+    }
     /// Resolve a tag once to its immutable linux/amd64 manifest before conversion or preview.
     pub async fn resolved_image(&self, image: &str) -> Result<String, String> {
         let img = OciImageRef::parse(image)?;
@@ -660,7 +705,15 @@ pub struct OciExtractor {
 impl OciExtractor {
     pub fn new() -> Result<Self, String> {
         let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::default())
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many OCI redirects")
+                } else if attempt.url().scheme() != "https" {
+                    attempt.error("OCI redirects must use HTTPS")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .connect_timeout(std::time::Duration::from_secs(20))
             .timeout(std::time::Duration::from_secs(1800));
         if let Some(path) = std::env::var_os("HOSTABLE_OCI_CA_CERT") {
@@ -1744,8 +1797,9 @@ fn extract_layer_stream<R: Read>(
     Ok(())
 }
 
-/// Scans a cache directory and prunes any orphaned temporary layer files (.layer_*.tmp)
-/// or unpacked cache directories (*.cache) older than max_age_secs.
+/// Scans a cache directory and prunes orphaned operation artifacts: temporary
+/// layer files, unpacked cache directories, per-task conversion caches and
+/// decrypted backup directories older than max_age_secs.
 pub fn prune_stale_cache_files(cache_dir: &Path, max_age_secs: u64) {
     if !cache_dir.exists() {
         return;
@@ -1755,7 +1809,12 @@ pub fn prune_stale_cache_files(cache_dir: &Path, max_age_secs: u64) {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if (name.starts_with(".layer_") && name.ends_with(".tmp")) || name.ends_with(".cache") {
+            let operation_artifact = name.starts_with(".layer_")
+                || name.starts_with("task_")
+                || name.starts_with("decrypt_")
+                || name.ends_with(".cache")
+                || name.ends_with(".tmp");
+            if operation_artifact {
                 if let Ok(meta) = entry.metadata() {
                     if let Ok(modified) = meta.modified() {
                         if let Ok(age) = now.duration_since(modified) {
@@ -2166,11 +2225,16 @@ mod tests {
         fs::create_dir_all(&dummy_cache_dir).unwrap();
         fs::write(dummy_cache_dir.join("some_file"), b"cache").unwrap();
 
+        let dummy_decrypt_dir = temp_dir.join("decrypt_restore_test");
+        fs::create_dir_all(&dummy_decrypt_dir).unwrap();
+        fs::write(dummy_decrypt_dir.join("restore.dump"), b"plaintext").unwrap();
+
         let keep_file = temp_dir.join("keep_me.txt");
         fs::write(&keep_file, b"keep this").unwrap();
 
         assert!(dummy_tmp.exists());
         assert!(dummy_cache_dir.exists());
+        assert!(dummy_decrypt_dir.exists());
         assert!(keep_file.exists());
 
         // Run pruning with max_age_secs = 0 (prunes all matching cache files)
@@ -2183,6 +2247,10 @@ mod tests {
         assert!(
             !dummy_cache_dir.exists(),
             "Cache directory should have been pruned"
+        );
+        assert!(
+            !dummy_decrypt_dir.exists(),
+            "Decrypted backup directory should have been pruned"
         );
         assert!(keep_file.exists(), "Non-cache file must remain intact");
 

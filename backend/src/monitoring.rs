@@ -115,6 +115,7 @@ pub async fn collect_all(s: &Arc<AppState>) -> Result<Vec<Value>, String> {
             reports.push(crate::databases::health_report(s,id).await.unwrap_or_else(|e|json!({"id":id,"kind":"database","name":instance["name"],"status":"unreachable","observed_at":runtime::now(),"alerts":[e]})));
         }
     }
+    reports.extend(crate::recovery::assessment(s).await?);
     for r in &reports {
         db.put_record(
             "health",
@@ -122,6 +123,9 @@ pub async fn collect_all(s: &Arc<AppState>) -> Result<Vec<Value>, String> {
             r,
         )
         .await?;
+    }
+    if let Err(e) = crate::notifications::process(s, &reports).await {
+        tracing::warn!("Alert delivery: {}", e);
     }
     Ok(reports)
 }

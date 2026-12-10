@@ -8,6 +8,9 @@ The product direction confirmed for this plan is **a Proxmox container platform 
 
 ## Implementation update
 
+13 October 2026 follow-up: deployment request keys and lookup, read-only image/infrastructure review, guided deployment with non-secret drafts and operation URLs, indexed/paginated job history with separate bounded event rows and retention, recovery objectives and persisted HTTPS webhook delivery, and mandatory Sigstore provenance in release/install/update paths are implemented locally. Full WAL/PITR was explicitly excluded. Live Proxmox checks, actual webhook receiver integration and verification of a newly published attested release remain acceptance work.
+
+
 The user authorized local implementation first; Proxmox access will follow later. The follow-up implementation covers recommendations 2-6 and extends the existing OCI converter with managed image and guest update workflows.
 
 | Area | Implemented locally | Remaining acceptance or scope |
@@ -29,6 +32,11 @@ The user authorized local implementation first; Proxmox access will follow later
 The implementation is in integration and acceptance. No production-ready or live Proxmox acceptance claim is made. Retained roots/snapshots and backups are deliberate recovery points; cleanup is operator-controlled. PITR, in-place PostgreSQL major upgrades, high availability, arbitrary image compatibility and destructive data deletion remain separate scope.
 
 ### Validation record
+
+13 October 2026 follow-up validation: 49 ordinary Rust tests passed (three infrastructure cases explicitly ignored), 41 API and nine update-worker tests passed, frontend Svelte/TypeScript checks and production build passed, installer Bash syntax and release workflow YAML/permissions passed, and Git whitespace checks passed. Headless Chromium validated the wizard, warning acknowledgement, draft secrecy, digest pinning, lost-response reload recovery, application/operation URLs and mobile navigation; review used simulated deployment responses while API tests used the disposable HTTPS OCI registry. A real local HTTPS receiver proved alert authentication, private CA trust, failed-delivery retry, restart persistence, stable event IDs, secret redaction and resolution notices. Signature-rejection worker tests simulate the GitHub CLI result; real attested-release publishing/verification and live Proxmox acceptance remain required.
+
+19 November 2026 hardening pass validation: 51 ordinary Rust tests passed (three infrastructure cases explicitly ignored), 42 API and nine update-worker tests passed, frontend Svelte/TypeScript checks and the production build passed, and Clippy completed with correctness lints denied. This pass added stored-token replay rejection, loopback-default binding with explicit non-loopback warnings, process/database file permission hardening, crash-safe cache and generated-template cleanup, ownership gates for direct LXC lifecycle operations, transactional update cutover state, fail-closed job enumeration, error-preserving event replay, stable alert identities, asynchronous restore materialization, HTTPS-only gateway transport, OCI redirect downgrade rejection, and CI Clippy/push/deployment-playbook gates. Live Proxmox and Linux infrastructure acceptance remain outstanding.
+
 
 Local checks on 3–4 October 2026:
 

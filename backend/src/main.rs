@@ -22,9 +22,12 @@ pub mod ansible;
 mod converter;
 mod databases;
 pub mod db;
+mod deployment_preview;
 mod guest;
+mod job_store;
 mod jobs;
 mod monitoring;
+mod notifications;
 mod oci;
 mod proxmox;
 mod recipes;
@@ -101,6 +104,8 @@ enum Commands {
     Deploy {
         #[arg(short, long, value_name = "FILE")]
         file: PathBuf,
+        #[arg(long)]
+        request_key: Option<String>,
     },
     PullDocker {
         #[arg(short, long, value_name = "IMAGE")]
@@ -126,6 +131,10 @@ enum Commands {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     tracing_subscriber::fmt::init();
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
     dotenvy::dotenv().ok();
     dotenvy::from_path("/etc/hostable/.env").ok();
 
@@ -161,13 +170,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let deployment_lock = Arc::new(tokio::sync::Semaphore::new(1));
 
             // Startup cache hygiene: prune stale temporary artifacts older than 1 hour
-            let cache_path = std::path::PathBuf::from("/cache");
-            if cache_path.exists() {
-                oci::prune_stale_cache_files(&cache_path, 3600);
-            } else {
-                let local_cache = std::path::PathBuf::from("./cache");
-                oci::prune_stale_cache_files(&local_cache, 3600);
-            }
+            let cache_path = runtime::data_dir().join("cache");
+            oci::prune_stale_cache_files(&cache_path, 3600);
 
             let shared_state = Arc::new(AppState {
                 proxmox: proxmox_client,
@@ -208,6 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .allow_headers([
                         axum::http::header::AUTHORIZATION,
                         axum::http::header::CONTENT_TYPE,
+                        axum::http::header::HeaderName::from_static("idempotency-key"),
                     ])
             };
 
@@ -224,6 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(std::io::Error::other)?;
             monitoring::start_scheduler(shared_state.clone());
             recovery::start_scheduler(shared_state.clone());
+            jobs::start_retention(shared_state.ansible.clone());
             let app = Router::new()
                 .route("/api/manager/updates", get(updates::status))
                 .route("/api/manager/updates/check", post(updates::check_now))
@@ -306,6 +312,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     get(get_default_network_handler),
                 )
                 .route("/api/ansible/deploy", post(ansible::trigger_deploy_handler))
+                .route("/api/deploy/preview", post(deployment_preview::handler))
+                .route("/api/deploy/requests/{key}", get(ansible::deployment_request))
                 .route(
                     "/api/ansible/tasks/{task_id}/events",
                     get(ansible::get_task_events_handler),
@@ -343,17 +351,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_state(shared_state);
 
             let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
-            let addr: SocketAddr = format!(
-                "{}:{}",
-                env::var("HOSTABLE_BIND").unwrap_or_else(|_| "0.0.0.0".into()),
-                port
-            )
-            .parse()
-            .unwrap();
+            let bind = env::var("HOSTABLE_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+            let addr: SocketAddr = format!("{bind}:{port}").parse().map_err(|_| {
+                std::io::Error::other(format!(
+                    "Invalid HOSTABLE_BIND/PORT combination: {bind}:{port}"
+                ))
+            })?;
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    "Listening on {} without TLS. Terminate HTTPS in front of Hostable and restrict access to trusted management networks.",
+                    addr
+                );
+            }
             tracing::info!("Listening on {}", addr);
 
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-            axum::serve(listener, app).await.unwrap();
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(std::io::Error::other)?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+                .map_err(std::io::Error::other)?;
         }
 
         Commands::Convert { file, out } => {
@@ -372,13 +390,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Deploy { file } => {
+        Commands::Deploy { file, request_key } => {
+            let key = request_key.clone().unwrap_or_else(|| runtime::id("deploy"));
+            eprintln!(
+                "Deployment request key: {key}. Reuse --request-key {key} if the response is lost."
+            );
             let params: ansible::AnsibleDeployParams=serde_json::from_slice(&fs::read(file)?).map_err(|_|std::io::Error::other("deploy --file expects a JSON deployment specification containing image, hostname, storage and network. Build Dockerfiles into an OCI image first."))?;
             ansible::validate_deploy_params(&params).map_err(std::io::Error::other)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &manager_request(Method::POST, "/ansible/deploy", Some(json!(params))).await?
+                    &manager_request_key(
+                        Method::POST,
+                        "/ansible/deploy",
+                        Some(json!(params)),
+                        Some(&key)
+                    )
+                    .await?
                 )?
             );
         }
@@ -497,10 +525,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    tracing::info!(
+        "Shutdown signal received; no new requests will be accepted. Unfinished operations are marked interrupted on the next start."
+    );
+}
+
 async fn manager_request(
     method: Method,
     path: &str,
     body: Option<Value>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    manager_request_key(method, path, body, None).await
+}
+async fn manager_request_key(
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    key: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let base = env::var("HOSTABLE_MANAGER_URL").unwrap_or_else(|_| {
         format!(
@@ -534,6 +595,9 @@ async fn manager_request(
         .build()?
         .request(method, format!("{}{}", base.trim_end_matches('/'), path))
         .bearer_auth(token.trim());
+    if let Some(key) = key {
+        request = request.header("Idempotency-Key", key);
+    }
     if let Some(body) = body {
         request = request.json(&body);
     }

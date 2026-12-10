@@ -14,6 +14,8 @@
   import { onMount, onDestroy } from 'svelte';
   import { apiGet } from './lib/api';
 
+  const views=['dashboard','lxc','workloads','operations','converter','catalog','databases','jobs','secureweb','settings'];
+  const readView=()=>{const view=window.location.hash.slice(1).split('/')[0];currentView=views.includes(view)?view:'dashboard';sidebarOpen=false;};
   let currentView = 'dashboard';
   let isAuthenticated = false;
   let isChecking = true;
@@ -26,6 +28,8 @@
   }
 
   onMount(async () => {
+    readView();
+    window.addEventListener('hashchange',readView);
     window.addEventListener('hostable-logout', logout);
     const token = localStorage.getItem('hostable_token');
     if (token) {
@@ -41,6 +45,7 @@
   });
 
   onDestroy(() => {
+    window.removeEventListener('hashchange',readView);
     window.removeEventListener('hostable-logout', logout);
   });
 
@@ -49,6 +54,7 @@
   }
 
   function setView(view: string) {
+    window.location.hash=view;
     currentView = view;
     sidebarOpen = false;
   }
@@ -63,11 +69,11 @@
   <Login on:login={onLogin} />
 {:else}
 <div class="app-layout">
-  <button class="mobile-menu-btn" on:click={() => sidebarOpen = !sidebarOpen} aria-label="Toggle menu">
+  <button class="mobile-menu-btn" on:click={() => sidebarOpen = !sidebarOpen} aria-label="Toggle menu" aria-expanded={sidebarOpen} aria-controls="primary-nav">
     {sidebarOpen ? '✕' : '☰'}
   </button>
 
-  <aside class="sidebar" class:sidebar-open={sidebarOpen}>
+  <aside id="primary-nav" class="sidebar" class:sidebar-open={sidebarOpen}>
     <div class="sidebar-brand">Hostable.</div>
     <nav>
       <button class="nav-item {currentView === 'dashboard' ? 'active' : ''}" on:click={() => setView('dashboard')}>📊 Dashboard</button>

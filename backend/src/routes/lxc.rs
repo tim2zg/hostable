@@ -309,6 +309,7 @@ pub async fn ws_logs_handler(
 }
 
 async fn handle_log_socket(mut socket: WebSocket, vmid_str: String, state: Arc<AppState>) {
+    #[cfg(debug_assertions)]
     if std::env::var("PROXMOX_MOCK").is_ok() {
         let _ = socket
             .send(Message::Text(

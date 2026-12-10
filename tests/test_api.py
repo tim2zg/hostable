@@ -90,7 +90,7 @@ class Proxmox(BaseHTTPRequestHandler):
                 Proxmox.guests[vmid]={'config':config,'status':'stopped'}
         elif '/lxc/101/status/' in path: data = 'UPID:beta:1:2:3:vzstart:101:user:'
         elif '/lxc/103/status/' in path: data = 'UPID:beta:1:2:3:vzstart:103:user:'
-        elif path.endswith('/lxc/101/config'): data = {'hostname':'web','description':'external guest','tags':'hostable;managed'}
+        elif path.endswith('/lxc/101/config'): data = {'hostname':'web','description':'hostable.task=fixture-managed','tags':'hostable;managed'}
         elif path.endswith('/snapshot'): data = []
         else: status = 400; data = {'errors':{'fixture':'rejected'}}
         body = json.dumps({'data':data}).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(body)
@@ -109,6 +109,7 @@ class API(unittest.TestCase):
         env = {k:v for k,v in os.environ.items() if not k.startswith(('PROXMOX_','HOSTABLE_','DATABASE_URL','SECUREWEB_'))}
         env.update(PORT=str(port),HOSTABLE_BIND='127.0.0.1',PROXMOX_NODE='alpha',PROXMOX_API_URL='http://127.0.0.1:'+str(cls.pve.server_port)+'/api2/json',DATABASE_URL='sqlite:///'+pathlib.Path(cls.temp.name,'metadata.db').as_posix()+'?mode=rwc',HOSTABLE_DATA_DIR=str(pathlib.Path(cls.temp.name,'data')))
         binary = pathlib.Path(os.environ.get('HOSTABLE_TEST_BINARY',ROOT / 'backend' / 'target' / 'debug' / ('backend.exe' if os.name == 'nt' else 'backend')))
+        env['HOSTABLE_ALERT_WEBHOOK_URL']=''  # Never inherit a real receiver from service configuration.
         cls.env = env; cls.binary = binary
         cls.log = open(pathlib.Path(cls.temp.name,'server.log'),'w')
         cls.addClassCleanup(cls.log.close)
@@ -130,8 +131,9 @@ class API(unittest.TestCase):
             cls.process.terminate()
             try: cls.process.wait(timeout=10)
             except subprocess.TimeoutExpired: cls.process.kill(); cls.process.wait(timeout=10)
-    def request(self,path,method='GET',body=None,auth=True):
+    def request(self,path,method='GET',body=None,auth=True,extra_headers=None):
         headers = {'Authorization':'Bearer '+self.token} if auth else {}
+        if extra_headers: headers.update(extra_headers)
         if body is not None: headers['Content-Type']='application/json'
         req = urllib.request.Request(self.base+'/api'+path,data=json.dumps(body).encode() if body is not None else None,headers=headers,method=method)
         try:
@@ -157,6 +159,14 @@ class API(unittest.TestCase):
     def test_operations_use_actual_node(self):
         Proxmox.task_exit='OK'; self.assertEqual(self.request('/lxcs/101/start','POST',{})[0],200)
         self.assertIn(('POST','/api2/json/nodes/beta/lxc/101/status/start'),Proxmox.calls)
+    def test_unmanaged_container_lifecycle_is_refused(self):
+        Proxmox.guests[104]={'config':{'hostname':'external','description':'external guest'},'status':'running'}
+        self.addCleanup(Proxmox.guests.pop,104,None)
+        before=len(Proxmox.calls)
+        status,result=self.request('/lxcs/104/stop','POST',{})
+        self.assertEqual(status,409,result)
+        self.assertIn('not managed by Hostable',str(result))
+        self.assertFalse(any(m=='POST' and '/lxc/104/status' in p for m,p in Proxmox.calls[before:]))
     def test_qemu_is_rejected(self): self.assertGreaterEqual(self.request('/lxcs/102/start','POST',{})[0],400)
     def test_task_failure_is_not_success(self):
         Proxmox.task_exit='simulated failure'
@@ -305,6 +315,48 @@ class API(unittest.TestCase):
             self.assertEqual(read_template(output.read_bytes())['app/version']['data'],b'v1')
             self.assertFalse(pathlib.Path(str(output)+'.cache').exists())
 
+    def test_deploy_review_is_read_only_and_duplicate_retries_survive_restart(self):
+        import sqlite3
+        registry=Registry(pathlib.Path(self.temp.name,'preview-registry'));self.addCleanup(registry.close)
+        version=registry.image('v1')
+        env=self.env.copy();env['HOSTABLE_OCI_CA_CERT']=str(registry.ca)
+        self.restart_server(env);self.addCleanup(lambda:self.restart_server(self.env))
+        connection=sqlite3.connect(self.temp.name+'/metadata.db')
+        def cleanup():
+            connection.execute("DELETE FROM hostable_records WHERE kind='workload' AND id='31000'");connection.commit();connection.close()
+            Proxmox.guests={};Proxmox.templates={};Proxmox.uploads=[]
+        self.addCleanup(cleanup)
+        body={'hostname':'review-fixture','node':'beta','vmid':31000,'image':registry.repository+':v1','template_storage':'local','storage_pool':'disk','ip_address':'192.168.50.103/24','env_vars':{'PRIVATE':'never-in-preview'},'mountpoints':[{'storage':'disk','size_gb':8,'container':'/data'}]}
+        before=len([1 for method,path in Proxmox.calls if method=='POST'])
+        status,review=self.request('/deploy/preview','POST',body);self.assertEqual(status,200,review)
+        self.assertEqual(review['image']['resolved_image'],registry.repository+'@'+version['digest'])
+        self.assertNotIn('never-in-preview',json.dumps(review))
+        self.assertEqual(len([1 for method,path in Proxmox.calls if method=='POST']),before)
+        self.assertNotIn('/v2/fixture/app/blobs/'+version['layer'],registry.requests)
+        self.assertEqual(self.request('/deploy/preview','POST',dict(body,storage_pool='missing'))[0],400)
+        headers={'Idempotency-Key':'api-review-retry'}
+        status,first=self.request('/ansible/deploy','POST',body,extra_headers=headers);self.assertEqual(status,202,first)
+        status,again=self.request('/deploy','POST',body,extra_headers=headers);self.assertEqual(status,202,again)
+        self.assertEqual(first['task_id'],again['task_id']);self.assertTrue(again['replayed'])
+        job=self.wait_job(first['task_id']);self.assertEqual(job['status'],'succeeded',job)
+        self.assertEqual(self.request('/deploy/requests/api-review-retry')[1]['task_id'],first['task_id'])
+        self.assertEqual(self.request('/ansible/deploy','POST',dict(body,memory=2048),extra_headers=headers)[0],409)
+        self.restart_server(env)
+        status,replayed=self.request('/ansible/deploy','POST',body,extra_headers=headers);self.assertEqual(status,202,replayed)
+        self.assertEqual(replayed['task_id'],first['task_id'])
+        creates=[1 for method,path,fields in Proxmox.payloads if method=='POST' and path.endswith('/lxc') and fields.get('vmid')==['31000']]
+        self.assertEqual(len(creates),1)
+        self.assertEqual(self.request('/jobs?limit=1')[0],200)
+        self.assertEqual(self.request('/jobs?limit=0')[0],400)
+
+    def test_recovery_objectives_are_validated_and_persisted(self):
+        body={'interval_hours':0,'target_instance_id':None,'max_backup_age_hours':6,'max_drill_age_hours':48,'target_restore_seconds':120}
+        status,saved=self.request('/recovery/policy','PUT',body);self.assertEqual(status,200,saved)
+        report=self.request('/recovery')[1]
+        self.assertEqual(report['policy']['target_restore_seconds'],120);self.assertIn('objectives',report);self.assertIn('notifications',report)
+        self.assertEqual(self.request('/recovery/policy','PUT',dict(body,target_restore_seconds=86401))[0],400)
+        self.assertEqual(self.request('/recovery')[1]['policy']['target_restore_seconds'],120)
+
     def seeded_workload(self, stateful=True):
         import sqlite3
         connection=sqlite3.connect(self.temp.name+'/metadata.db')
@@ -407,10 +459,14 @@ class API(unittest.TestCase):
         completed_id=self.request('/workloads/fixture_workload/apply','POST',{'plan_id':preview['plan']['id']})[1]['task_id'];self.assertEqual(self.wait_job(completed_id)['status'],'succeeded')
         self.stop_process()
         for kind in ['job','rollout']:
-            value=json.loads(connection.execute('SELECT body FROM hostable_records WHERE kind=? AND id=?',(kind,completed_id)).fetchone()[0])
-            if kind=='job':value['status']='running'
-            else:value['stage']='HEALTH'
-            connection.execute('UPDATE hostable_records SET body=? WHERE kind=? AND id=?',(json.dumps(value),kind,completed_id))
+            if kind=='job':
+                value=json.loads(connection.execute('SELECT body FROM hostable_jobs WHERE id=?',(completed_id,)).fetchone()[0])
+                value['status']='running'
+                connection.execute('UPDATE hostable_jobs SET status=?,body=? WHERE id=?',('running',json.dumps(value),completed_id))
+            else:
+                value=json.loads(connection.execute('SELECT body FROM hostable_records WHERE kind=? AND id=?',(kind,completed_id)).fetchone()[0])
+                value['stage']='HEALTH'
+                connection.execute('UPDATE hostable_records SET body=? WHERE kind=? AND id=?',(json.dumps(value),kind,completed_id))
         connection.commit();self.restart_server(self.env)
         self.assertIn('confirm_complete',self.request('/jobs/'+completed_id+'/inspect','POST',{})[1]['actions'])
         self.assertEqual(self.request('/jobs/'+completed_id+'/recover','POST',{'action':'confirm_complete'})[0],200)
@@ -450,6 +506,10 @@ class API(unittest.TestCase):
         result=subprocess.run([str(self.binary),'deploy','--file',str(spec)],cwd=self.temp.name,env=env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr);payload=json.loads(result.stdout);self.assertIn('task_id',payload)
         job=self.wait_job(payload['task_id']);self.assertEqual(job['status'],'failed');self.assertIn('already allocated',str(job['events']))
+        request_key=result.stderr.split('Deployment request key: ',1)[1].split('. Reuse',1)[0]
+        retry=subprocess.run([str(self.binary),'deploy','--file',str(spec),'--request-key',request_key],cwd=self.temp.name,env=env,capture_output=True,text=True,timeout=10)
+        self.assertEqual(retry.returncode,0,retry.stderr);replay=json.loads(retry.stdout)
+        self.assertEqual(replay['task_id'],payload['task_id']);self.assertTrue(replay['replayed']);self.assertEqual(replay['status'],'failed')
         result=subprocess.run([str(self.binary),'job','--id',payload['task_id']],cwd=self.temp.name,env=env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(json.loads(result.stdout)['status'],'failed');self.assertNotIn(self.token,result.stdout)
         self.seeded_workload(False);preview_dir=pathlib.Path(self.temp.name,'previews');preview_dir.mkdir();preview_dir.chmod(0o755);preview=preview_dir/'update.json'
@@ -487,6 +547,44 @@ if std::path::Path::new(&root).join("fail-update").exists(){std::process::exit(1
         self.assertIsNone(self.request('/workloads/fixture_workload')[1]['operation']);self.assertEqual(Proxmox.guests[301]['status'],'running')
         self.assertTrue(any(m=='POST' and '/snapshot/' in p and p.endswith('/rollback') for m,p in Proxmox.calls))
         logs=self.request('/workloads/fixture_workload/logs')[1]['output'];self.assertNotIn('never-return-this',logs);self.assertIn('[redacted]',logs)
+    def test_webhook_retries_persist_deduplicate_and_report_recovery(self):
+        import ssl
+        tls=Registry(pathlib.Path(self.temp.name,'alert-tls'));self.addCleanup(tls.close)
+        receipts=[];responses={'status':503}
+        class Receiver(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(self):
+                receipts.append((self.headers.get('Authorization'),json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                self.send_response(responses['status']);self.send_header('Content-Length','0');self.end_headers()
+        server=ThreadingHTTPServer(('127.0.0.1',0),Receiver)
+        context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(str(tls.root/'registry.crt'),str(tls.root/'registry.key'))
+        server.socket=context.wrap_socket(server.socket,server_side=True)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        connection=self.seeded_workload(False)
+        workload=json.loads(connection.execute("SELECT body FROM hostable_records WHERE kind='workload' AND id='fixture_workload'").fetchone()[0])
+        workload['last_update_error']='fixture failure never-return-this'
+        connection.execute("UPDATE hostable_records SET body=? WHERE kind='workload' AND id='fixture_workload'",(json.dumps(workload),));connection.commit()
+        env=self.env.copy();env.update(HOSTABLE_ALERT_WEBHOOK_URL='https://127.0.0.1:'+str(server.server_port)+'/alerts',HOSTABLE_ALERT_WEBHOOK_CA_CERT=str(tls.ca),HOSTABLE_ALERT_WEBHOOK_TOKEN='fixture-receiver-token')
+        self.restart_server(env);self.addCleanup(lambda:self.restart_server(self.env))
+        self.assertEqual(self.request('/monitoring/refresh','POST',{})[0],200)
+        delivery=self.request('/recovery')[1]['notifications']
+        self.assertIsNotNone(delivery['error']);self.assertGreater(delivery['pending_transitions'],0)
+        self.assertEqual(receipts[0][0],'Bearer fixture-receiver-token');self.assertNotIn('never-return-this',json.dumps(receipts))
+        first_ids=[e['event_id'] for e in receipts[-1][1]['events']]
+        state=json.loads(connection.execute("SELECT body FROM hostable_records WHERE kind='alert_delivery' AND id='default'").fetchone()[0]);state['next_attempt_at']=0
+        connection.execute("UPDATE hostable_records SET body=? WHERE kind='alert_delivery' AND id='default'",(json.dumps(state),));connection.commit()
+        responses['status']=204
+        self.assertEqual(self.request('/monitoring/refresh','POST',{})[0],200)
+        self.assertEqual([e['event_id'] for e in receipts[-1][1]['events']],first_ids)
+        delivery=self.request('/recovery')[1]['notifications'];self.assertIsNone(delivery['error']);self.assertEqual(delivery['pending_transitions'],0)
+        delivered=len(receipts);self.request('/monitoring/refresh','POST',{});self.assertEqual(len(receipts),delivered)
+        workload['last_update_error']=None
+        connection.execute("UPDATE hostable_records SET body=? WHERE kind='workload' AND id='fixture_workload'",(json.dumps(workload),));connection.commit()
+        self.request('/monitoring/refresh','POST',{})
+        self.assertTrue(any(e['state']=='resolved' and e['alert']['resource_id']=='fixture_workload' for e in receipts[-1][1]['events']))
+        delivered=len(receipts);self.restart_server(env);self.request('/monitoring/refresh','POST',{});self.assertEqual(len(receipts),delivered)
+
     def test_z_restart_marks_running_jobs_interrupted_and_preserves_token(self):
         Proxmox.task_exit='BLOCK'
         status,data=self.request('/ansible/deploy','POST',{'hostname':'restart-test','node':'beta','ostemplate':'local:vztmpl/debian-12-standard_test_amd64.tar.zst','storage_pool':'disk','ip_address':'192.168.50.103/24'})

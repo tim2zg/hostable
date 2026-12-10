@@ -269,8 +269,9 @@ pub async fn policy(
         ));
     }
     if s.ansible
-        .get(&w.active.owner)
+        .try_get(&w.active.owner)
         .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
         .is_some_and(|j| matches!(j.status.as_str(), "queued" | "running" | "interrupted"))
     {
         return Err((
@@ -356,6 +357,10 @@ pub async fn plan(
     Path(id): Path<String>,
     Json(r): Json<PlanRequest>,
 ) -> Result<Json<Value>, Error> {
+    plan_core(s, id, r).await
+}
+
+pub async fn plan_core(s: Arc<AppState>, id: String, r: PlanRequest) -> Result<Json<Value>, Error> {
     if !matches!(
         r.mode.as_str(),
         "image" | "recipe" | "rollback" | "refresh_credentials"
@@ -375,8 +380,9 @@ pub async fn plan(
         ));
     }
     if s.ansible
-        .get(&w.active.owner)
+        .try_get(&w.active.owner)
         .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
         .is_some_and(|j| matches!(j.status.as_str(), "queued" | "running" | "interrupted"))
     {
         return Err((
@@ -922,6 +928,10 @@ pub async fn apply(
     Path(id): Path<String>,
     Json(r): Json<ApplyRequest>,
 ) -> Result<Response, Error> {
+    apply_core(s, id, r).await
+}
+
+pub async fn apply_core(s: Arc<AppState>, id: String, r: ApplyRequest) -> Result<Response, Error> {
     let guard = s
         .ansible
         .lock_resource(&format!("workload:{}", id))
@@ -1016,16 +1026,21 @@ pub async fn apply(
         snapshot: None,
         pending_upid: None,
     };
-    save_rollout(&s, &rollout).await.map_err(api_error)?;
     let consumed = UpdatePlan { used: true, ..p };
-    db(&s)
-        .map_err(api_error)?
-        .put_record("update_plan", &consumed.id, &json!(consumed))
-        .await
-        .map_err(api_error)?;
     w.operation = Some(task_id.clone());
     w.status = "updating".into();
-    save(&s, &w).await.map_err(api_error)?;
+    let rollout_value = serde_json::to_value(&rollout).map_err(|e| api_error(e.to_string()))?;
+    let plan_value = serde_json::to_value(&consumed).map_err(|e| api_error(e.to_string()))?;
+    let workload_value = serde_json::to_value(&w).map_err(|e| api_error(e.to_string()))?;
+    db(&s)
+        .map_err(api_error)?
+        .put_records(&[
+            ("rollout", &rollout.id, &rollout_value),
+            ("update_plan", &consumed.id, &plan_value),
+            ("workload", &w.id, &workload_value),
+        ])
+        .await
+        .map_err(api_error)?;
     tokio::spawn(async move {
         let _guard = guard;
         let _lxc_guard = lxc_guard;
@@ -1035,12 +1050,33 @@ pub async fn apply(
 }
 
 /// All direct LXC mutations participate in the same operation guard as rollouts.
+pub fn require_managed_config(config: &Value, vmid: u32) -> Result<(), String> {
+    let managed = config["data"]["description"]
+        .as_str()
+        .is_some_and(|d| d.lines().any(|l| l.starts_with("hostable.task=")));
+    let allow_unmanaged = std::env::var("HOSTABLE_ALLOW_UNMANAGED_LXC")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if managed || allow_unmanaged {
+        Ok(())
+    } else {
+        Err(format!(
+            "Container {} is not managed by Hostable. Set HOSTABLE_ALLOW_UNMANAGED_LXC=true to allow direct lifecycle operations on unmanaged containers.",
+            vmid
+        ))
+    }
+}
 pub async fn mutation_guard(
     s: &Arc<AppState>,
     vmid: u32,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
     for value in db(s)?.list_records("workload").await? {
-        let w: Workload = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let w: Workload = match serde_json::from_value(value) {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!("Skipping unreadable workload record: {}", e);
+                continue;
+            }
+        };
         if w.previous.iter().any(|v| v.vmid == vmid) {
             return Err("This is a retained previous revision. Use a reviewed rollback plan to reactivate it safely.".into());
         }
@@ -1050,17 +1086,33 @@ pub async fn mutation_guard(
             );
         }
     }
+    for value in db(s)?.list_records("rollout").await? {
+        let r: Rollout = match serde_json::from_value(value) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("Skipping unreadable rollout record: {}", e);
+                continue;
+            }
+        };
+        let active = !matches!(r.stage.as_str(), "COMPLETE" | "ROLLED_BACK");
+        if active && (r.source.vmid == vmid || r.target.as_ref().is_some_and(|t| t.vmid == vmid)) {
+            return Err("A rollout still owns this container; inspect that operation first".into());
+        }
+    }
     if let Some(record) = db(s)?.get_record("container", &vmid.to_string()).await? {
         if let Some(task) = record["task_id"].as_str() {
             if s.ansible
-                .get(task)
-                .await
+                .try_get(task)
+                .await?
                 .is_some_and(|j| matches!(j.status.as_str(), "queued" | "running" | "interrupted"))
             {
                 return Err("A deployment or update still owns this container; inspect that operation first".into());
             }
         }
     }
+    let node = s.proxmox.resolve_lxc_node(vmid).await?;
+    let config = s.proxmox.get_lxc_config(&node, vmid).await?;
+    require_managed_config(&config, vmid)?;
     s.ansible.lock_resource(&format!("lxc:{}", vmid)).await
 }
 pub async fn inspect(
@@ -1361,16 +1413,15 @@ pub async fn schedule(s: &Arc<AppState>) -> Result<(), String> {
         db(s)?
             .put_record("update_attempt", &w.id, &json!({"at":runtime::now()}))
             .await?;
-        let preview = plan(
-            RequireAuth,
-            State(s.clone()),
-            Path(w.id.clone()),
-            Json(PlanRequest {
+        let preview = plan_core(
+            s.clone(),
+            w.id.clone(),
+            PlanRequest {
                 mode: "recipe".into(),
                 image: None,
                 backup_storage: w.update.backup_storage.clone(),
                 database_id: None,
-            }),
+            },
         )
         .await
         .map_err(|(_, e)| e)?;
@@ -1378,14 +1429,9 @@ pub async fn schedule(s: &Arc<AppState>) -> Result<(), String> {
             .as_str()
             .ok_or("Missing scheduled plan")?
             .to_string();
-        apply(
-            RequireAuth,
-            State(s.clone()),
-            Path(w.id),
-            Json(ApplyRequest { plan_id: id }),
-        )
-        .await
-        .map_err(|(_, e)| e)?;
+        apply_core(s.clone(), w.id, ApplyRequest { plan_id: id })
+            .await
+            .map_err(|(_, e)| e)?;
     }
     Ok(())
 }
