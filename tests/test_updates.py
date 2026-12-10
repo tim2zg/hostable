@@ -25,10 +25,12 @@ class UpdateWorker(unittest.TestCase):
         self.stage.mkdir(parents=True)
         self.request = {'version': 'v1.5.20', 'current_version': 'v1.5.19', 'stage': str(self.stage), 'port': 3000,
                         'binary_url': worker.REPOSITORY + '/releases/download/v1.5.20/hostable-linux-amd64',
-                        'checksum_url': worker.REPOSITORY + '/releases/download/v1.5.20/hostable-linux-amd64.sha256'}
+                        'checksum_url': worker.REPOSITORY + '/releases/download/v1.5.20/hostable-linux-amd64.sha256',
+                        'provenance_url': worker.REPOSITORY + '/releases/download/v1.5.20/hostable-linux-amd64.sigstore.json'}
         self.installed = Path(self.temporary.name).resolve() / 'installed-binary'
         self.installed.write_bytes(b'previous manager')
         (self.stage / 'candidate').write_bytes(b'new manager')
+        (self.stage / 'provenance').write_text('{}',encoding='utf-8')
         (self.root / 'metadata.db').write_bytes(b'previous metadata')
         (self.root / '.env').write_bytes(b'previous configuration')
         (self.root / 'admin-token').write_bytes(b'fixture token')
@@ -55,11 +57,29 @@ class UpdateWorker(unittest.TestCase):
         (self.stage / 'checksum').write_text(digest + '  hostable-linux-amd64\n', encoding='utf-8')
         with patch.object(worker.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'hostable v1.5.20\n', '')) as run:
             worker.verify_candidate(self.stage, 'v1.5.20')
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, 2)
             (self.stage / 'candidate').write_bytes(b'corrupt release')
             with self.assertRaises(ValueError):
                 worker.verify_candidate(self.stage, 'v1.5.20')
+            self.assertEqual(run.call_count, 2)
+
+    def test_untrusted_provenance_prevents_candidate_execution(self):
+        data = bytearray(20); data[:6] = b'\x7fELF\x02\x01'; data[18:20] = (62).to_bytes(2, 'little')
+        (self.stage / 'candidate').write_bytes(data)
+        (self.stage / 'checksum').write_text(hashlib.sha256(data).hexdigest() + '  hostable-linux-amd64\n', encoding='utf-8')
+        with patch.object(worker.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'invalid signature')) as run:
+            with self.assertRaisesRegex(ValueError, 'provenance'):
+                worker.verify_candidate(self.stage, 'v1.5.20')
             self.assertEqual(run.call_count, 1)
+            command = run.call_args.args[0]
+            self.assertEqual(command[:3], ['gh','attestation','verify'])
+            self.assertIn('--deny-self-hosted-runners', command)
+            self.assertIn('tim2zg/hostable/.github/workflows/release.yml', command)
+        (self.stage / 'provenance').unlink()
+        with patch.object(worker.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'provenance'):
+                worker.verify_candidate(self.stage, 'v1.5.20')
+            run.assert_not_called()
 
     def test_wrong_reported_version_is_rejected(self):
         data = bytearray(20)

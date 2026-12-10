@@ -94,6 +94,11 @@ fn endpoint(raw: &str) -> Result<reqwest::Url, &'static str> {
     {
         return Err("Use an HTTP(S) gateway URL without credentials, query, or fragment.");
     }
+    if url.scheme() == "http" && !is_loopback(&url) {
+        return Err(
+            "Use HTTPS for a remote gateway or loopback HTTP for a gateway on this manager.",
+        );
+    }
     Ok(url)
 }
 
@@ -129,17 +134,12 @@ fn is_loopback(url: &reqwest::Url) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn credentials(url: &reqwest::Url, token: String) -> Result<String, &'static str> {
+fn validate_token(token: String) -> Result<String, &'static str> {
     if token.is_empty() {
         return Ok(token);
     }
     if !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("The configured gateway token must contain a single printable bearer value.");
-    }
-    if url.scheme() == "http" && !is_loopback(url) {
-        return Err(
-            "Use HTTPS for a remote gateway or loopback HTTP for a gateway on this manager.",
-        );
     }
     Ok(token)
 }
@@ -184,19 +184,28 @@ impl SecureWebClient {
     pub fn new(db: Arc<crate::db::DbBackend>) -> Self {
         let raw = env::var("SECUREWEB_GATEWAY_URL").unwrap_or_default();
         let url = endpoint(&raw);
-        let token = url.as_ref().map_err(|e| *e).and_then(|url| {
+        let token = url.as_ref().map_err(|e| *e).and_then(|_| {
             let token =
                 match env::var_os("SECUREWEB_GATEWAY_TOKEN_FILE").filter(|path| !path.is_empty()) {
                     Some(path) => token_file(std::path::Path::new(&path))?,
                     None => env::var("SECUREWEB_GATEWAY_TOKEN").unwrap_or_default(),
                 };
-            credentials(url, token)
+            validate_token(token)
         });
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(8));
         if url.as_ref().is_ok_and(is_loopback) {
             client = client.no_proxy();
+        }
+        if let Some(path) = env::var_os("SECUREWEB_GATEWAY_CA_CERT").filter(|p| !p.is_empty()) {
+            match std::fs::read(path)
+                .map_err(|_| ())
+                .and_then(|pem| reqwest::Certificate::from_pem(&pem).map_err(|_| ()))
+            {
+                Ok(cert) => client = client.add_root_certificate(cert),
+                Err(_) => tracing::error!("Invalid SECUREWEB_GATEWAY_CA_CERT"),
+            }
         }
         let gateway_url = url
             .map(|u| u.as_str().trim_end_matches('/').to_owned())
@@ -508,7 +517,7 @@ pub async fn delete_route(
 
 #[cfg(test)]
 mod tests {
-    use super::{credentials, endpoint, route_key, valid_domain};
+    use super::{endpoint, route_key, valid_domain, validate_token};
 
     #[test]
     fn gateway_credentials_stay_on_a_trusted_endpoint() {
@@ -520,28 +529,16 @@ mod tests {
         ] {
             assert!(endpoint(raw).is_err());
         }
-        assert!(
-            credentials(
-                &endpoint("http://gw.example.org").unwrap(),
-                "private".into()
-            )
-            .is_err()
-        );
+        assert!(endpoint("http://gw.example.org").is_err());
         for raw in [
             "https://gw.example.org",
             "http://127.0.0.1:4181",
             "http://[::1]:4181",
             "http://localhost:4181",
         ] {
-            assert!(credentials(&endpoint(raw).unwrap(), "private".into()).is_ok());
+            assert!(endpoint(raw).is_ok());
         }
-        assert!(
-            credentials(
-                &endpoint("https://gw.example.org").unwrap(),
-                "two\nlines".into()
-            )
-            .is_err()
-        );
+        assert!(validate_token("two\nlines".into()).is_err());
     }
 
     #[test]

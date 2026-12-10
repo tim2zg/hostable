@@ -69,6 +69,7 @@ struct Release {
     url: String,
     binary_url: String,
     checksum_url: String,
+    provenance_url: String,
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Check {
@@ -124,6 +125,7 @@ fn parse_release(value: &Value) -> Result<Release, String> {
         url: format!("{REPOSITORY}/releases/tag/{version}"),
         binary_url: asset("hostable-linux-amd64", 128 * 1024 * 1024)?,
         checksum_url: asset("hostable-linux-amd64.sha256", 4096)?,
+        provenance_url: asset("hostable-linux-amd64.sigstore.json", 4 * 1024 * 1024)?,
     })
 }
 async fn fetch_release(client: &reqwest::Client, url: &str) -> Result<Release, String> {
@@ -355,7 +357,7 @@ async fn stage_and_dispatch(release: &Release) -> Result<(), String> {
         .parse()
         .map_err(|_| "Invalid manager port")?;
     let request = stage.join("request.json");
-    crate::runtime::write_secret(&request, json!({"version":release.version,"current_version":VERSION,"stage":stage,"port":port,"binary_url":release.binary_url,"checksum_url":release.checksum_url}).to_string().as_bytes())?;
+    crate::runtime::write_secret(&request, json!({"version":release.version,"current_version":VERSION,"stage":stage,"port":port,"binary_url":release.binary_url,"checksum_url":release.checksum_url,"provenance_url":release.provenance_url}).to_string().as_bytes())?;
     let result = tokio::time::timeout(
         Duration::from_secs(180),
         tokio::process::Command::new("python3")
@@ -369,7 +371,7 @@ async fn stage_and_dispatch(release: &Release) -> Result<(), String> {
     .map_err(|_| "Release preparation timed out")?
     .map_err(|_| "Cannot launch Python update worker")?;
     if !result.status.success() {
-        return Err("Release download, checksum or binary validation failed; inspect the retained staging directory".into());
+        return Err("Release download, checksum, provenance or binary validation failed; inspect the retained staging directory".into());
     }
     crate::runtime::write_secret(&updates.join("operation.json"), json!({"phase":"queued","version":release.version,"stage":stage,"updated_at":crate::runtime::now(),"message":"Release verified; manager restart scheduled"}).to_string().as_bytes())?;
     let mut command;
@@ -521,7 +523,7 @@ mod tests {
         );
     }
     fn fixture() -> Value {
-        json!({"tag_name":"v1.5.20","draft":false,"prerelease":false,"assets":[{"name":"hostable-linux-amd64","state":"uploaded","size":120,"browser_download_url":format!("{REPOSITORY}/releases/download/v1.5.20/hostable-linux-amd64")},{"name":"hostable-linux-amd64.sha256","state":"uploaded","size":86,"browser_download_url":format!("{REPOSITORY}/releases/download/v1.5.20/hostable-linux-amd64.sha256")}]})
+        json!({"tag_name":"v1.5.20","draft":false,"prerelease":false,"assets":[{"name":"hostable-linux-amd64","state":"uploaded","size":120,"browser_download_url":format!("{REPOSITORY}/releases/download/v1.5.20/hostable-linux-amd64")},{"name":"hostable-linux-amd64.sha256","state":"uploaded","size":86,"browser_download_url":format!("{REPOSITORY}/releases/download/v1.5.20/hostable-linux-amd64.sha256")},{"name":"hostable-linux-amd64.sigstore.json","state":"uploaded","size":200,"browser_download_url":format!("{REPOSITORY}/releases/download/v1.5.20/hostable-linux-amd64.sigstore.json")}]})
     }
     #[test]
     fn releases_require_stable_versions_complete_assets_and_repository_origin() {
@@ -549,7 +551,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 2048];
-            stream.read(&mut request).await.unwrap();
+            let _ = stream.read(&mut request).await.unwrap();
             stream
                 .write_all(
                     format!(

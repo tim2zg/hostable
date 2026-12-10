@@ -6,9 +6,9 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 if command -v apt-get >/dev/null; then
   apt-get update
-  apt-get install -y ca-certificates curl ansible openssh-client postgresql-client openssl xz-utils gnupg python3 util-linux
+  apt-get install -y ca-certificates curl ansible openssh-client postgresql-client openssl xz-utils gnupg python3 util-linux gh
 elif command -v apk >/dev/null; then
-  apk add --no-cache ca-certificates curl ansible openssh-client postgresql17-client openssl xz libgcc gnupg python3 util-linux bash
+  apk add --no-cache ca-certificates curl ansible openssh-client postgresql17-client openssl xz libgcc gnupg python3 util-linux bash github-cli
 else
   echo "A Debian or Alpine manager guest is required."; exit 1
 fi
@@ -30,6 +30,7 @@ PROXMOX_CA_CERT=/etc/hostable/proxmox-ca.pem
 PROXMOX_INSECURE_TLS=false
 HOSTABLE_DATA_DIR=/etc/hostable
 DATABASE_URL=sqlite:///etc/hostable/hostable.db?mode=rwc
+HOSTABLE_BIND=0.0.0.0
 PORT=3000
 EOF
   chmod 600 /etc/hostable/.env
@@ -45,13 +46,25 @@ else
   [[ $release =~ ^v[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.-]*)?$ ]] || { echo "Invalid release tag"; exit 1; }
   base="https://github.com/tim2zg/hostable/releases/download/$release"
 fi
-curl --fail --location --retry 3 "$base/hostable-linux-amd64" -o "$work/hostable-linux-amd64"
-curl --fail --location --retry 3 "$base/hostable-linux-amd64.sha256" -o "$work/checksum"
+curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' "$base/hostable-linux-amd64" -o "$work/hostable-linux-amd64"
+curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' "$base/hostable-linux-amd64.sha256" -o "$work/checksum"
 expected=$(awk 'NR==1 {print $1}' "$work/checksum")
 [[ $expected =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Invalid release checksum"; exit 1; }
 actual=$(sha256sum "$work/hostable-linux-amd64" | awk '{print $1}')
 [[ $expected == "$actual" ]] || { echo "Release checksum mismatch"; exit 1; }
+curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' "$base/hostable-linux-amd64.sigstore.json" -o "$work/provenance"
+[[ $(wc -c < "$work/provenance") -le 4194304 ]] || { echo "Release provenance exceeds 4 MiB"; exit 1; }
+gh attestation verify "$work/hostable-linux-amd64" --bundle "$work/provenance" \
+  --repo tim2zg/hostable --hostname github.com \
+  --signer-workflow tim2zg/hostable/.github/workflows/release.yml \
+  --cert-identity-regex '^https://github\.com/tim2zg/hostable/\.github/workflows/release\.yml@refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$' \
+  --cert-oidc-issuer https://token.actions.githubusercontent.com \
+  --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners \
+  > "$work/provenance-verification.txt" || { echo "Provenance verification failed. Install a current GitHub CLI with attestation support; the candidate has not run."; exit 1; }
 chmod 755 "$work/hostable-linux-amd64"
+reported_version=$("$work/hostable-linux-amd64" --version)
+[[ $reported_version =~ ^hostable\ v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release version"; exit 1; }
+[[ $release == latest || $reported_version == "hostable $release" ]] || { echo "Release version mismatch"; exit 1; }
 "$work/hostable-linux-amd64" --help >/dev/null
 if [[ -e /usr/local/bin/hostable ]]; then cp -p /usr/local/bin/hostable /usr/local/bin/hostable.previous; fi
 install -m 755 "$work/hostable-linux-amd64" /usr/local/bin/hostable.new

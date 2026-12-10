@@ -6,13 +6,14 @@
     pve_headers:
       Authorization: "PVEAPIToken={{ pve_api_token_id }}={{ pve_api_token_secret }}"
       Content-Type: "application/json"
+  no_log: true
 
 - name: Check if Container {{ lxc_vmid }} already exists
   ansible.builtin.uri:
     url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ pve_node }}/lxc/{{ lxc_vmid }}/status/current"
     method: GET
     headers: "{{ pve_headers }}"
-    validate_certs: false
+    validate_certs: "{{ proxmox_validate_certs | default(true) }}"
     status_code: [200, 404, 500]
   register: container_check
 
@@ -62,7 +63,7 @@
         headers: "{{ pve_headers }}"
         body_format: json
         body: "{{ create_payload }}"
-        validate_certs: false
+        validate_certs: "{{ proxmox_validate_certs | default(true) }}"
         status_code: [200, 201]
       register: create_task
 
@@ -71,7 +72,7 @@
         url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ pve_node }}/tasks/{{ create_task.json.data }}/status"
         method: GET
         headers: "{{ pve_headers }}"
-        validate_certs: false
+        validate_certs: "{{ proxmox_validate_certs | default(true) }}"
       register: task_status
       until: task_status.json.data.status == 'stopped'
       retries: 60
@@ -98,7 +99,7 @@
         headers: "{{ pve_headers }}"
         body_format: json
         body: "{{ update_payload }}"
-        validate_certs: false
+        validate_certs: "{{ proxmox_validate_certs | default(true) }}"
         status_code: 200
 
 - name: Ensure Container is Started
@@ -106,7 +107,7 @@
     url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ pve_node }}/lxc/{{ lxc_vmid }}/status/start"
     method: POST
     headers: "{{ pve_headers }}"
-    validate_certs: false
+    validate_certs: "{{ proxmox_validate_certs | default(true) }}"
     status_code: [200, 500]
   ignore_errors: true
 
@@ -115,7 +116,7 @@
     url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ pve_node }}/lxc/{{ lxc_vmid }}/interfaces"
     method: GET
     headers: "{{ pve_headers }}"
-    validate_certs: false
+    validate_certs: "{{ proxmox_validate_certs | default(true) }}"
     status_code: [200, 500]
   register: iface_result
   retries: 15

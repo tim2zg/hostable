@@ -60,6 +60,40 @@ impl DbBackend {
         Ok(())
     }
 
+    pub async fn put_records(
+        &self,
+        records: &[(&str, &str, &serde_json::Value)],
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(pool) => {
+                let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+                for (kind, id, value) in records {
+                    sqlx::query("INSERT INTO hostable_records (kind,id,body) VALUES ($1,$2,$3) ON CONFLICT (kind,id) DO UPDATE SET body=EXCLUDED.body")
+                        .bind(*kind)
+                        .bind(*id)
+                        .bind(value.to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                tx.commit().await.map_err(|e| e.to_string())
+            }
+            Self::Sqlite(pool) => {
+                let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+                for (kind, id, value) in records {
+                    sqlx::query("INSERT INTO hostable_records (kind,id,body) VALUES (?,?,?) ON CONFLICT (kind,id) DO UPDATE SET body=excluded.body")
+                        .bind(*kind)
+                        .bind(*id)
+                        .bind(value.to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                tx.commit().await.map_err(|e| e.to_string())
+            }
+        }
+    }
+
     pub async fn get_record(
         &self,
         kind: &str,
@@ -174,12 +208,18 @@ impl DbBackend {
             Ok((DbBackend::Postgres(pool), admin_token))
         } else {
             tracing::info!("Initializing Embedded SQLite database ({})", db_url);
+            #[cfg(unix)]
+            let mut sqlite_path = None;
             if let Some(path_str) = db_url.strip_prefix("sqlite://") {
                 let clean_path = path_str.split('?').next().unwrap_or(path_str);
                 if let Some(parent) = Path::new(clean_path).parent() {
                     if !parent.as_os_str().is_empty() && !parent.exists() {
                         let _ = fs::create_dir_all(parent);
                     }
+                }
+                #[cfg(unix)]
+                {
+                    sqlite_path = Some(clean_path.to_string());
                 }
             }
 
@@ -188,6 +228,16 @@ impl DbBackend {
                 .connect(&db_url)
                 .await
                 .map_err(|e| format!("Failed to connect to SQLite: {}", e))?;
+
+            // The metadata database contains the token verifier and all platform
+            // records. Protect it even when the process runs outside systemd's
+            // UMask=0077 or a hardened container runtime.
+            #[cfg(unix)]
+            if let Some(path) = &sqlite_path {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("Failed to secure SQLite database: {}", e))?;
+            }
 
             sqlx::query(
                 r#"
@@ -278,51 +328,81 @@ impl DbBackend {
         Ok(raw_token)
     }
 
+    fn looks_like_token_hash(value: &str) -> bool {
+        value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
     pub async fn verify_token(&self, raw_token: &str) -> Result<bool, String> {
+        if raw_token.is_empty() {
+            return Ok(false);
+        }
         let hashed = Self::hash_token(raw_token);
+        // Accepting the stored value itself would turn a database read into an
+        // admin login. Only exact hash matches are valid for current tokens; the
+        // plaintext branch exists solely to migrate pre-hash installations.
+        let legacy_candidate = !Self::looks_like_token_hash(raw_token);
         match self {
             DbBackend::Postgres(pool) => {
-                let user: Option<(i32, String)> = sqlx::query_as(
-                    "SELECT id, api_token FROM users WHERE api_token = $1 OR api_token = $2",
-                )
-                .bind(&hashed)
-                .bind(raw_token)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| e.to_string())?;
-
-                if let Some((id, stored)) = user {
-                    if stored == raw_token {
-                        // In-place migration of legacy token to SHA-256 hash
-                        let _ = sqlx::query("UPDATE users SET api_token = $1 WHERE id = $2")
-                            .bind(&hashed)
-                            .bind(id)
-                            .execute(pool)
-                            .await;
+                let current: Option<(i32,)> =
+                    sqlx::query_as("SELECT id FROM users WHERE api_token = $1")
+                        .bind(&hashed)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                if current.is_some() {
+                    return Ok(true);
+                }
+                if !legacy_candidate {
+                    return Ok(false);
+                }
+                let legacy: Option<(i32, String)> =
+                    sqlx::query_as("SELECT id, api_token FROM users WHERE api_token = $1")
+                        .bind(raw_token)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                if let Some((id, stored)) = legacy {
+                    if Self::looks_like_token_hash(&stored) {
+                        return Ok(false);
                     }
+                    let _ = sqlx::query("UPDATE users SET api_token = $1 WHERE id = $2")
+                        .bind(&hashed)
+                        .bind(id)
+                        .execute(pool)
+                        .await;
                     Ok(true)
                 } else {
                     Ok(false)
                 }
             }
             DbBackend::Sqlite(pool) => {
-                let user: Option<(i64, String)> = sqlx::query_as(
-                    "SELECT id, api_token FROM users WHERE api_token = ? OR api_token = ?",
-                )
-                .bind(&hashed)
-                .bind(raw_token)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| e.to_string())?;
-
-                if let Some((id, stored)) = user {
-                    if stored == raw_token {
-                        let _ = sqlx::query("UPDATE users SET api_token = ? WHERE id = ?")
-                            .bind(&hashed)
-                            .bind(id)
-                            .execute(pool)
-                            .await;
+                let current: Option<(i64,)> =
+                    sqlx::query_as("SELECT id FROM users WHERE api_token = ?")
+                        .bind(&hashed)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                if current.is_some() {
+                    return Ok(true);
+                }
+                if !legacy_candidate {
+                    return Ok(false);
+                }
+                let legacy: Option<(i64, String)> =
+                    sqlx::query_as("SELECT id, api_token FROM users WHERE api_token = ?")
+                        .bind(raw_token)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                if let Some((id, stored)) = legacy {
+                    if Self::looks_like_token_hash(&stored) {
+                        return Ok(false);
                     }
+                    let _ = sqlx::query("UPDATE users SET api_token = ? WHERE id = ?")
+                        .bind(&hashed)
+                        .bind(id)
+                        .execute(pool)
+                        .await;
                     Ok(true)
                 } else {
                     Ok(false)
@@ -447,6 +527,31 @@ mod tests {
                 .unwrap();
         assert_eq!(migrated_token, DbBackend::hash_token(legacy_token));
 
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn stored_hash_is_not_accepted_as_a_bearer_token() {
+        let db_path =
+            std::env::temp_dir().join(format!("test_hostable_hash_{}.db", rand::random::<u32>()));
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let (backend, token) = DbBackend::init(Some(db_url)).await.expect("init failed");
+        assert!(backend.verify_token(&token).await.expect("verify failed"));
+        let stored = match &backend {
+            DbBackend::Sqlite(pool) => {
+                let (value,): (String,) =
+                    sqlx::query_as("SELECT api_token FROM users WHERE username = 'admin'")
+                        .fetch_one(pool)
+                        .await
+                        .expect("fetch stored token failed");
+                value
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            !backend.verify_token(&stored).await.expect("verify failed"),
+            "the stored verifier itself must not authenticate"
+        );
         let _ = std::fs::remove_file(db_path);
     }
 }

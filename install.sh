@@ -36,6 +36,7 @@ PROXMOX_INSECURE_TLS=false
 HOSTABLE_DATA_DIR=/etc/hostable
 HOSTABLE_DEFAULT_BRIDGE=$bridge
 DATABASE_URL=sqlite:///etc/hostable/hostable.db?mode=rwc
+HOSTABLE_BIND=0.0.0.0
 PORT=3000
 EOF
 pct create "$vmid" "$templates:vztmpl/$template" --net0 "name=eth0,bridge=$bridge,ip=dhcp" --rootfs "$storage:8" --memory 2048 --cores 2 --unprivileged 1 --features nesting=1 --hostname hostable-manager --onboot 1

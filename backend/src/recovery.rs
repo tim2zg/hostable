@@ -12,10 +12,90 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RecoveryPolicy {
     pub interval_hours: u32,
     pub target_instance_id: Option<String>,
+    #[serde(default = "backup_age")]
+    pub max_backup_age_hours: u32,
+    #[serde(default = "drill_age")]
+    pub max_drill_age_hours: u32,
+    #[serde(default = "restore_time")]
+    pub target_restore_seconds: u32,
+}
+fn backup_age() -> u32 {
+    24
+}
+fn drill_age() -> u32 {
+    168
+}
+fn restore_time() -> u32 {
+    3600
+}
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            interval_hours: 0,
+            target_instance_id: None,
+            max_backup_age_hours: backup_age(),
+            max_drill_age_hours: drill_age(),
+            target_restore_seconds: restore_time(),
+        }
+    }
+}
+pub async fn read_policy(s: &AppState) -> Result<RecoveryPolicy, String> {
+    s.db.as_ref()
+        .ok_or("Metadata unavailable")?
+        .get_record("recovery_policy", "default")
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())
+        .map(|p| p.unwrap_or_default())
+}
+pub fn assess(
+    p: &RecoveryPolicy,
+    apps: &[Value],
+    backups: &[Value],
+    drills: &[Value],
+    now: u64,
+) -> Vec<Value> {
+    apps.iter().filter(|a|a["status"]=="ready").map(|app|{
+        let id=app["id"].as_str().unwrap_or("");
+        let latest=backups.iter().filter(|b|b["app_id"]==id&&b["status"]=="ready").max_by_key(|b|b["created_at"].as_u64().unwrap_or(0));
+        let verified=drills.iter().filter(|d|d["status"]=="verified"&&(d["app_id"]==id||backups.iter().any(|b|b["app_id"]==id&&b["id"]==d["backup_id"]))).max_by_key(|d|d["finished_at"].as_u64().unwrap_or(0));
+        let backup_age=latest.and_then(|b|b["created_at"].as_u64()).map(|t|now.saturating_sub(t));
+        let drill_age=verified.and_then(|d|d["finished_at"].as_u64()).map(|t|now.saturating_sub(t));
+        let duration=verified.and_then(|d|d["duration_seconds"].as_u64());
+        let mut alerts=Vec::<String>::new();
+        if p.max_backup_age_hours>0&&backup_age.is_none_or(|age|age>u64::from(p.max_backup_age_hours)*3600){alerts.push("Recovery target: no successful backup within the maximum backup age".into());}
+        if p.max_drill_age_hours>0&&drill_age.is_none_or(|age|age>u64::from(p.max_drill_age_hours)*3600){alerts.push("Recovery target: no successful restore drill within the verification window".into());}
+        if p.target_restore_seconds>0 {
+            match duration {Some(seconds) if seconds>u64::from(p.target_restore_seconds)=>alerts.push("Recovery target: measured restore exceeds the target duration".into()),None=>alerts.push("Recovery target: restore duration has not been measured".into()),_=>{}}
+        }
+        json!({"id":format!("recovery_{id}"),"app_id":id,"kind":"recovery","name":app["name"],"status":if alerts.is_empty(){"within_targets"}else{"attention"},"observed_at":now,"backup_age_seconds":backup_age,"last_verified_at":verified.map(|v|v["finished_at"].clone()),"restore_duration_seconds":duration,"target_restore_seconds":p.target_restore_seconds,"alerts":alerts})
+    }).collect()
+}
+pub async fn assessment(s: &AppState) -> Result<Vec<Value>, String> {
+    let db = s.db.as_ref().ok_or("Metadata unavailable")?;
+    let instances = db.list_records("database").await?;
+    let apps = db
+        .list_records("app_database")
+        .await?
+        .into_iter()
+        .filter(|a| {
+            instances
+                .iter()
+                .any(|i| i["id"] == a["instance_id"] && i["status"] == "ready")
+        })
+        .collect::<Vec<_>>();
+    Ok(assess(
+        &read_policy(s).await?,
+        &apps,
+        &db.list_records("backup").await?,
+        &db.list_records("restore_drill").await?,
+        runtime::now(),
+    ))
 }
 pub struct Materialized {
     pub path: PathBuf,
@@ -61,7 +141,11 @@ pub async fn materialize(backup: &crate::databases::Backup) -> Result<Materializ
         return Err("Invalid backup reference".into());
     }
     let source = crate::databases::backup_root().join(&backup.filename);
-    if backup.sha256.is_empty() || crate::databases::hash_file(&source)? != backup.sha256 {
+    let hash_path = source.clone();
+    let actual = tokio::task::spawn_blocking(move || crate::databases::hash_file(&hash_path))
+        .await
+        .map_err(|e| e.to_string())??;
+    if backup.sha256.is_empty() || actual != backup.sha256 {
         return Err("Backup integrity check failed; no target was created".into());
     }
     if !backup.encrypted {
@@ -94,13 +178,11 @@ pub async fn status(
     State(s): State<Arc<AppState>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let db = s.db.as_ref().unwrap();
-    let p = db
-        .get_record("recovery_policy", "default")
+    let p = read_policy(&s)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .unwrap_or(json!(RecoveryPolicy::default()));
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(
-        json!({"policy":p,"encrypted_backups":std::env::var("HOSTABLE_BACKUP_GPG_RECIPIENT").is_ok_and(|v|!v.is_empty()),"backup_directory":crate::databases::backup_root(),"independent_destination_configured":std::env::var_os("HOSTABLE_BACKUP_DIR").is_some(),"verification":db.list_records("restore_drill").await.map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?,"retained_targets":db.list_records("drill_target").await.map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?,"pitr":"Logical backups restore to a backup boundary. WAL archiving and point-in-time recovery require a separate PostgreSQL recovery deployment."}),
+        json!({"policy":p,"objectives":assessment(&s).await.map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?,"notifications":crate::notifications::view(&s).await.map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?,"encrypted_backups":std::env::var("HOSTABLE_BACKUP_GPG_RECIPIENT").is_ok_and(|v|!v.is_empty()),"backup_directory":crate::databases::backup_root(),"independent_destination_configured":std::env::var_os("HOSTABLE_BACKUP_DIR").is_some(),"verification":db.list_records("restore_drill").await.map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?,"retained_targets":db.list_records("drill_target").await.map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?,"pitr":"Logical backups restore to a backup boundary. WAL archiving and point-in-time recovery require a separate PostgreSQL recovery deployment."}),
     ))
 }
 pub async fn policy(
@@ -108,7 +190,12 @@ pub async fn policy(
     State(s): State<Arc<AppState>>,
     Json(p): Json<RecoveryPolicy>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    if p.interval_hours > 8760 || p.interval_hours > 0 && p.target_instance_id.is_none() {
+    if p.max_backup_age_hours > 8760
+        || p.max_drill_age_hours > 8760
+        || p.target_restore_seconds > 86400
+        || p.interval_hours > 8760
+        || p.interval_hours > 0 && p.target_instance_id.is_none()
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "Select a separate verification instance and a valid interval".into(),
@@ -157,16 +244,19 @@ async fn launch(s: Arc<AppState>, id: &str, target: &str) -> Result<String, Stri
         .lock_resource(&format!("restore_drill:{}", id))
         .await?;
     let job = s.ansible.create("restore_drill", id).await?;
+    let started = runtime::now();
+    let clock = std::time::Instant::now();
+    let app_id = backup["app_id"].clone();
     let copy = job.clone();
     let id = id.to_string();
     let target = target.to_string();
-    s.db.as_ref().unwrap().put_record("restore_drill",&id,&json!({"backup_id":id,"target_instance_id":target,"task_id":job,"status":"running","started_at":runtime::now()})).await?;
+    s.db.as_ref().unwrap().put_record("restore_drill",&id,&json!({"backup_id":id,"target_instance_id":target,"task_id":job,"status":"running","app_id":app_id,"started_at":started})).await?;
     tokio::spawn(async move {
         let _guard = guard;
         let result = crate::databases::verify_backup(&s, &id, &target, &copy).await;
         let status = if result.is_ok() { "verified" } else { "failed" };
         let error = result.err();
-        let _=s.db.as_ref().unwrap().put_record("restore_drill",&id,&json!({"backup_id":id,"target_instance_id":target,"task_id":copy,"status":status,"finished_at":runtime::now(),"error":error})).await;
+        let _=s.db.as_ref().unwrap().put_record("restore_drill",&id,&json!({"backup_id":id,"target_instance_id":target,"task_id":copy,"status":status,"app_id":app_id,"started_at":started,"finished_at":runtime::now(),"duration_seconds":clock.elapsed().as_secs(),"error":error})).await;
         if let Some(e) = error {
             s.ansible.finish_error(&copy, &e).await;
         } else {
@@ -251,6 +341,45 @@ pub fn start_scheduler(s: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_targets_require_fresh_verified_evidence_and_measure_duration() {
+        let p = RecoveryPolicy {
+            max_backup_age_hours: 1,
+            max_drill_age_hours: 2,
+            target_restore_seconds: 60,
+            ..Default::default()
+        };
+        let apps = vec![json!({"id":"app","name":"App","status":"ready"})];
+        let backups =
+            vec![json!({"id":"backup","app_id":"app","created_at":9500,"status":"ready"})];
+        let drills = vec![
+            json!({"backup_id":"backup","app_id":"app","status":"verified","finished_at":9000,"duration_seconds":45}),
+        ];
+        let rows = assess(&p, &apps, &backups, &drills, 10000);
+        assert!(rows[0]["alerts"].as_array().unwrap().is_empty());
+        assert_eq!(rows[0]["restore_duration_seconds"], 45);
+        assert_eq!(
+            assess(&p, &apps, &[], &[], 10000)[0]["alerts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let slow = vec![
+            json!({"backup_id":"backup","app_id":"app","status":"verified","finished_at":9000,"duration_seconds":120}),
+        ];
+        assert_eq!(
+            assess(&p, &apps, &backups, &slow, 10000)[0]["alerts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let failed = vec![
+            json!({"backup_id":"backup","app_id":"app","status":"failed","finished_at":9999,"duration_seconds":1}),
+        ];
+        assert!(assess(&p, &apps, &backups, &failed, 10000)[0]["last_verified_at"].is_null());
+    }
     #[tokio::test]
     #[ignore = "Requires a disposable GPG keyring; run explicitly with HOSTABLE_TEST_GPG_RECIPIENT and GNUPGHOME"]
     async fn gpg_backup_encryption_materialization_and_integrity() {

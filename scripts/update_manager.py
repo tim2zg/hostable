@@ -39,7 +39,7 @@ def validate_request(request, root):
     stage = Path(request['stage']).resolve()
     if stage.parent != root / 'updates' or not re.fullmatch(r'update_[A-Za-z0-9]+', stage.name):
         raise ValueError('Invalid update staging directory')
-    for key, name in [('binary_url', 'hostable-linux-amd64'), ('checksum_url', 'hostable-linux-amd64.sha256')]:
+    for key, name in [('binary_url', 'hostable-linux-amd64'), ('checksum_url', 'hostable-linux-amd64.sha256'), ('provenance_url', 'hostable-linux-amd64.sigstore.json')]:
         if request[key] != REPOSITORY + '/releases/download/' + request['version'] + '/' + name:
             raise ValueError('Untrusted release asset URL')
     if not isinstance(request['port'], int) or not 1 <= request['port'] <= 65535:
@@ -81,6 +81,26 @@ def verify_candidate(stage, version):
         raise ValueError('Release checksum mismatch')
     if len(header) < 20 or header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != 62:
         raise ValueError('Release must be a Linux x86-64 ELF binary')
+    # Verify the exact artifact against GitHub's Sigstore trust and our release
+    # workflow identity before granting execution permission.
+    bundle = stage / 'provenance'
+    if not bundle.is_file() or not 0 < bundle.stat().st_size <= 4 * 1024 * 1024:
+        raise ValueError('A bounded release provenance bundle is required')
+    identity = r'^https://github\.com/tim2zg/hostable/\.github/workflows/release\.yml@refs/(heads/main|tags/' + re.escape(version) + r')$'
+    try:
+        attested = subprocess.run([
+            'gh', 'attestation', 'verify', str(binary), '--bundle', str(bundle),
+            '--repo', 'tim2zg/hostable', '--hostname', 'github.com',
+            '--signer-workflow', 'tim2zg/hostable/.github/workflows/release.yml',
+            '--cert-identity-regex', identity,
+            '--cert-oidc-issuer', 'https://token.actions.githubusercontent.com',
+            '--predicate-type', 'https://slsa.dev/provenance/v1',
+            '--deny-self-hosted-runners',
+        ], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError('A current GitHub CLI is required to verify release provenance') from exc
+    if attested.returncode:
+        raise ValueError('Release provenance verification failed; candidate was not executed')
     binary.chmod(0o700)
     result = subprocess.run([str(binary), '--version'], capture_output=True, text=True, timeout=10)
     if result.returncode or result.stdout.strip() != 'hostable ' + version:
@@ -238,6 +258,7 @@ def main():
             raise RuntimeError('Insufficient space to stage and retain a manager release')
         download(request['checksum_url'], stage / 'checksum', 4096)
         download(request['binary_url'], stage / 'candidate', LIMIT)
+        download(request['provenance_url'], stage / 'provenance', 4 * 1024 * 1024)
         verify_candidate(stage, request['version'])
     elif args.action == 'recover':
         recover(root, stage, request)

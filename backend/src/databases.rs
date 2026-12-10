@@ -1009,7 +1009,6 @@ pub async fn restore(
     if backup.status != "ready" {
         return Err(bad("Backup integrity check failed; no target was created"));
     }
-    let materialized = crate::recovery::materialize(&backup).await.map_err(bad)?;
     let instance: Instance = load(&state, "database", &request.target_instance_id).await?;
     require_ready(&instance)?;
     let task = state
@@ -1017,9 +1016,11 @@ pub async fn restore(
         .create("restore", &request.target_instance_id)
         .await?;
     let copy = task.clone();
+    let backup = backup.clone();
     tokio::spawn(async move {
         let result: Result<String, String> = async {
             let _lock = lock(&instance.id).await?;
+            let materialized = crate::recovery::materialize(&backup).await?;
             state
                 .ansible
                 .event(
@@ -1112,7 +1113,17 @@ pub fn start_scheduler(state: Arc<AppState>) {
                 {
                     continue;
                 }
-                if certificates.ansible.list().await.iter().any(|j| {
+                let jobs = match certificates.ansible.list().await {
+                    Ok(jobs) => jobs,
+                    Err(e) => {
+                        tracing::error!(
+                            "Cannot inspect certificate jobs; skipping renewal this cycle: {}",
+                            e
+                        );
+                        continue;
+                    }
+                };
+                if jobs.iter().any(|j| {
                     j.kind == "certificate_renewal"
                         && j.resource == instance.id
                         && (matches!(j.status.as_str(), "queued" | "running")
@@ -1155,7 +1166,16 @@ pub fn start_scheduler(state: Arc<AppState>) {
                 if runtime::now() < due {
                     continue;
                 }
-                let jobs = state.ansible.list().await;
+                let jobs = match state.ansible.list().await {
+                    Ok(jobs) => jobs,
+                    Err(e) => {
+                        tracing::error!(
+                            "Cannot inspect backup jobs; skipping scheduling this cycle: {}",
+                            e
+                        );
+                        continue;
+                    }
+                };
                 if jobs.iter().any(|j| {
                     j.kind == "backup"
                         && j.resource == app.id
@@ -1808,6 +1828,7 @@ mod postgres_acceptance {
                 .ansible
                 .list()
                 .await
+                .unwrap()
                 .iter()
                 .any(|j| j.kind == "restore" && matches!(j.status.as_str(), "succeeded" | "failed"))
             {
@@ -1819,6 +1840,7 @@ mod postgres_acceptance {
             .ansible
             .list()
             .await
+            .unwrap()
             .into_iter()
             .find(|j| j.kind == "restore")
             .unwrap();
