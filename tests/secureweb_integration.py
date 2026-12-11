@@ -86,6 +86,8 @@ class GatewayIntegration(unittest.TestCase):
             "DATABASE_URL": "postgres://unused@127.0.0.1:1/unused",
         }
         self.start_gateway()
+        doctor = [sys.executable, "/scripts/secureweb.py", "doctor", "--directory", str(self.directory)]
+        subprocess.run(doctor, check=True)
         self.assertEqual(request(4181, "/api/routes")[0], 401)
         self.assertEqual(request(4181, "/api/health", {"Authorization": "Bearer wrong"})[0], 401)
         self.assertEqual(request(4180, "/api/routes", {"Host": "unmapped.test"})[0], 404)
@@ -118,12 +120,14 @@ class GatewayIntegration(unittest.TestCase):
 
         check_forwarding()
         self.stop_gateway()
+        self.assertNotEqual(subprocess.run(doctor).returncode, 0)
         offline = manager.request("/secureweb/status")[1]
         self.assertFalse(offline["connected"])
         self.assertEqual(offline["active_routes"], 0)
         self.assertEqual(offline["routes_source"], "cached")
         self.assertEqual([r["domain"] for r in offline["routes"]], [domain])
         self.start_gateway()
+        subprocess.run(doctor, check=True)
         check_forwarding()
         status, result = manager.request("/secureweb/routes/" + domain, "DELETE")
         self.assertEqual(status, 200, result)

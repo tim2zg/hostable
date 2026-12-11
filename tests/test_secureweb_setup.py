@@ -1,12 +1,14 @@
 """Regression tests for generating and reopening the local gateway configuration."""
 
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "secureweb.py"
@@ -24,6 +26,130 @@ class SecureWebSetupTests(unittest.TestCase):
             [sys.executable, SCRIPT, "init", "--directory", self.directory,
              "--allow-target", target, *options], text=True, capture_output=True,
         )
+
+    def doctor(self):
+        return subprocess.run([sys.executable, SCRIPT, "doctor", "--directory", self.directory],
+                              text=True, capture_output=True, timeout=10)
+
+    def gateway_fixture(self):
+        # Independent loopback listeners detect sending the control bearer to the traffic port.
+        calls = []
+        state = {"credential": "", "traffic_status": 200, "routes": b'[{"domain":"site.example.test"}]',
+                 "health_status": 200, "anonymous_status": 401}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                calls.append((self.server.server_port, self.path, bool(auth)))
+                if self.server is traffic:
+                    status, body = (state["traffic_status"], b"ok") if self.path == "/healthz" and not auth else (404, b"")
+                elif not auth:
+                    status, body = state["anonymous_status"], b""
+                elif auth != "Bearer " + state["credential"]:
+                    status, body = 401, auth.encode()  # Doctor must never echo response bodies.
+                elif self.path == "/api/health":
+                    status, body = state["health_status"], b'{"status":"ok"}'
+                elif self.path == "/api/routes":
+                    status, body = 200, state["routes"]
+                else:
+                    status, body = 404, b""
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+
+        traffic, control = (ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2))
+        for server in (traffic, control):
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        self.assertEqual(self.init("10.10.30.0/24", "--gateway-port", str(traffic.server_port),
+                                   "--control-port", str(control.server_port)).returncode, 0)
+        state["credential"] = (self.directory / "control.token").read_text().strip()
+        return state, calls, traffic.server_port, control.server_port
+
+    def test_doctor_checks_the_two_listeners_without_writing_or_disclosing_secrets(self):
+        state, calls, traffic, control = self.gateway_fixture()
+        # Operators can rotate the generated credential to another valid gateway bearer.
+        state["credential"] = "rotated." + "a-_~+/=" * 6
+        (self.directory / "control.token").write_text(state["credential"])
+        with (self.directory / "gateway.env").open("a") as f:
+            f.write("TRUST_PROXY_HEADERS=1\n")
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.directory.iterdir()}
+        result = self.doctor()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Registered routes: 1", result.stdout)
+        self.assertNotIn("site.example.test", result.stdout)
+        self.assertNotIn(state["credential"], result.stdout + result.stderr)
+        self.assertEqual(calls, [(traffic, "/healthz", False), (control, "/api/health", False),
+                                 (control, "/api/health", True), (control, "/api/routes", True)])
+        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.directory.iterdir()})
+
+    def test_doctor_distinguishes_control_authentication_storage_and_protocol_errors(self):
+        state, calls, _, _ = self.gateway_fixture()
+        state["anonymous_status"] = 200
+        result = self.doctor()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected 401", result.stderr)
+        self.assertFalse(any(auth for _, _, auth in calls))
+        state["anonymous_status"] = 401
+        token = state["credential"]
+        state["credential"] = "changed"
+        result = self.doctor()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("control.token", result.stderr)
+        self.assertNotIn(token, result.stdout + result.stderr)
+        state["credential"], state["health_status"] = token, 503
+        result = self.doctor()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("route database", result.stderr)
+        state["health_status"], state["routes"] = 200, token.encode()
+        result = self.doctor()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid JSON from /api/routes", result.stderr)
+        self.assertNotIn(token, result.stdout + result.stderr)
+
+    def test_doctor_checks_control_when_only_the_traffic_listener_fails(self):
+        state, _, traffic, _ = self.gateway_fixture()
+        state["traffic_status"] = 404
+        result = self.doctor()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{traffic}/healthz", result.stderr)
+        self.assertIn("Registered routes: 1", result.stdout)
+
+    def test_doctor_checks_paths_and_permissions_before_any_request(self):
+        _, calls, _, _ = self.gateway_fixture()
+        manager = self.directory / "hostable.env"
+        original = manager.read_text()
+        marker = self.directory.parent / "should-not-exist"
+        manager.write_text(original + f"touch {marker}\n")
+        result = self.doctor()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid or repeated assignment", result.stderr)
+        self.assertFalse(marker.exists())
+        manager.write_text(original.replace("http://127.0.0.1", "http://external.example"))
+        result = self.doctor()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SECUREWEB_GATEWAY_URL", result.stderr)
+        manager.write_text(original)
+        manager.chmod(0o644)
+        self.assertNotEqual(self.doctor().returncode, 0)
+        manager.chmod(0o600)
+        route_file = self.directory / "routes.sqlite"
+        route_file.symlink_to(self.directory / "control.token")
+        self.assertNotEqual(self.doctor().returncode, 0)
+        route_file.unlink()
+        token = self.directory / "control.token"
+        token.unlink()
+        token.symlink_to(manager)
+        self.assertNotEqual(self.doctor().returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_doctor_never_initializes_a_missing_directory(self):
+        self.assertNotEqual(self.doctor().returncode, 0)
+        self.assertFalse(self.directory.exists())
 
     def test_generated_pair_is_private_shell_compatible_and_repeatable(self):
         first = self.init()

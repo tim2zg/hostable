@@ -219,6 +219,13 @@
       </dl>
       {#if status.problem && status.configured && !refreshError}
         <p class="error" role="status">{status.problem}</p>
+        {#if !status.connected}
+          <details>
+            <summary>Check a local gateway installation</summary>
+            <p>On the gateway host, run this from the Hostable checkout with the directory you used for setup.</p>
+            <pre>python3 scripts/secureweb.py doctor --directory ~/.config/hostable-secureweb</pre>
+          </details>
+        {/if}
       {/if}
       {#if checkedAt}
         <p class="muted">Last checked <time datetime={checkedAt.toISOString()}>{checkedAt.toLocaleString()}</time></p>
@@ -391,15 +398,11 @@
     margin-top: .45rem;
   }
 
-  .setup summary {
+  summary {
     cursor: pointer;
   }
 
-  .setup details p {
-    margin-top: .45rem;
-  }
-
-  .setup pre {
+  details p, pre {
     margin-top: .45rem;
   }
 

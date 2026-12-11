@@ -56,6 +56,14 @@ The launcher starts a real manager and gateway with temporary storage and a disp
 
 ## Check a connection
 
+After starting both services, run the connection check as the account that owns the generated configuration directory:
+
+```sh
+python3 scripts/secureweb.py doctor --directory "$HOME/.config/hostable-secureweb"
+```
+
+The command reads the connection files, checks the gateway's traffic and management ports, and reports how many routes the management API confirms. A failed check exits with a nonzero status. You can run it on an existing installation while routes are serving traffic. To verify public DNS and TLS, open a registered application's HTTPS address from a client outside the gateway host.
+
 | Symptom | What to check |
 | --- | --- |
 | The gateway is unconfigured or unreachable | Load `hostable.env` into the manager process, restart it, and check that its gateway URL uses the management port. |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Configure a colocated Hostable and SecureWeb gateway, or try the local demo."""
+"""Configure and check a colocated Hostable and SecureWeb gateway, or try the local demo."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -47,6 +47,23 @@ def port(value):
     return parsed
 
 
+def settings(directory, targets, gateway_port, control_port):
+    token_path = directory / "control.token"
+    gateway = {
+        "HTTP_BIND": LOOPBACK,
+        "HTTP_PORT": str(gateway_port),
+        "SECUREWEB_HOSTABLE_BIND": f"{LOOPBACK}:{control_port}",
+        "SECUREWEB_HOSTABLE_ALLOWED_TARGETS": ",".join(sorted(set(targets))),
+        "SECUREWEB_HOSTABLE_TOKEN_FILE": str(token_path),
+        "SECUREWEB_HOSTABLE_ROUTES_FILE": str(directory / "routes.sqlite"),
+    }
+    manager = {
+        "SECUREWEB_GATEWAY_URL": f"http://{LOOPBACK}:{control_port}",
+        "SECUREWEB_GATEWAY_TOKEN_FILE": str(token_path),
+    }
+    return gateway, manager
+
+
 def configuration(directory, targets, gateway_port, control_port):
     import fcntl  # Private POSIX permissions and directory locks are required.
 
@@ -61,18 +78,7 @@ def configuration(directory, targets, gateway_port, control_port):
         raise ValueError(f"{directory} must be an owner-only directory (mode 0700)")
 
     token_path = directory / "control.token"
-    gateway = {
-        "HTTP_BIND": LOOPBACK,
-        "HTTP_PORT": str(gateway_port),
-        "SECUREWEB_HOSTABLE_BIND": f"{LOOPBACK}:{control_port}",
-        "SECUREWEB_HOSTABLE_ALLOWED_TARGETS": ",".join(sorted(set(targets))),
-        "SECUREWEB_HOSTABLE_TOKEN_FILE": str(token_path),
-        "SECUREWEB_HOSTABLE_ROUTES_FILE": str(directory / "routes.sqlite"),
-    }
-    manager = {
-        "SECUREWEB_GATEWAY_URL": f"http://{LOOPBACK}:{control_port}",
-        "SECUREWEB_GATEWAY_TOKEN_FILE": str(token_path),
-    }
+    gateway, manager = settings(directory, targets, gateway_port, control_port)
     files = {
         directory / filename: "".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items())
         for filename, values in (("gateway.env", gateway), ("hostable.env", manager))
@@ -140,6 +146,144 @@ def init(args):
     print("Open SecureWeb Gateway in the Hostable dashboard to check the connection.")
 
 
+def read_private(directory_fd, name, limit):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except OSError as error:
+        raise ValueError(f"cannot open {name}; check that the file exists and is readable by its owner") from error
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError(f"{name} must be a regular file owned by the service account (chmod 600)")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{name} exceeds its size limit")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{name} must be a UTF-8 text file") from error
+
+
+def read_settings(directory_fd, name):
+    result = {}
+    for number, line in enumerate(read_private(directory_fd, name, 65536).splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        # Interpret literal assignments only. Never run the file as a shell script.
+        try:
+            fields = shlex.split(line, comments=True)
+        except ValueError:
+            fields = []
+        if len(fields) == 1 and "=" in fields[0]:
+            key, value = fields[0].split("=", 1)
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) and key not in result:
+                result[key] = value
+                continue
+        raise ValueError(f"invalid or repeated assignment in {name} on line {number}")
+    return result
+
+
+def check_configuration(directory):
+    import fcntl
+
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise ValueError("cannot open configuration directory; use the existing private directory from init") from error
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("run doctor as the configuration owner and restrict the directory to mode 0700")
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        gateway = read_settings(fd, "gateway.env")
+        manager = read_settings(fd, "hostable.env")
+        try:
+            traffic = port(gateway.get("HTTP_PORT", ""))
+            control = port(gateway.get("SECUREWEB_HOSTABLE_BIND", "").rsplit(":", 1)[-1])
+        except argparse.ArgumentTypeError as error:
+            raise ValueError("check HTTP_PORT and the loopback SECUREWEB_HOSTABLE_BIND in gateway.env") from error
+        if traffic == control:
+            raise ValueError("the traffic and control listeners need different ports in gateway.env")
+        try:
+            targets = [network(cidr.strip()) for cidr in gateway.get("SECUREWEB_HOSTABLE_ALLOWED_TARGETS", "").split(",")]
+        except argparse.ArgumentTypeError as error:
+            raise ValueError("set SECUREWEB_HOSTABLE_ALLOWED_TARGETS in gateway.env to your guest CIDRs") from error
+        expected_gateway, expected_manager = settings(directory, targets, traffic, control)
+        # CIDR order and spacing are irrelevant to the gateway.
+        expected_gateway.pop("SECUREWEB_HOSTABLE_ALLOWED_TARGETS")
+        for name, actual, expected in (("gateway.env", gateway, expected_gateway), ("hostable.env", manager, expected_manager)):
+            for key, value in expected.items():
+                if actual.get(key) != value:
+                    raise ValueError(f"check {key} in {name}; use matching loopback ports and paths from init")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            name = "routes.sqlite" + suffix
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # SQLite creates the database on first startup and manages its sidecars.
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise ValueError(f"{name} must be a regular file owned by the service account")
+        token = read_private(fd, "control.token", 4096).rstrip("\r\n")
+        if not re.fullmatch(r"[A-Za-z0-9._~+/=-]{32,}", token):
+            raise ValueError("control.token must contain a single valid SecureWeb bearer credential")
+        return traffic, control, token
+    finally:
+        os.close(fd)
+
+
+def probe(local_port, path, expected_status, token=None):
+    # Bound responses and report only local diagnostics. An unexpected service can echo a bearer.
+    label = f"{LOOPBACK}:{local_port}{path}"
+    limit = 4 * 1024 * 1024 if path == "/api/routes" else 4096
+    try:
+        with local_response(local_port, path, token=token) as result:
+            if result.status != expected_status:
+                if result.status in (401, 403) and token:
+                    raise ValueError(f"{label} rejected authentication; check control.token and restart both services after rotation")
+                if result.status == 503 and token:
+                    raise ValueError(f"{label} returned HTTP 503; check the gateway route database and directory permissions")
+                raise ValueError(f"{label} returned HTTP {result.status}; expected {expected_status}. Check the configured listener")
+            data = result.read(limit + 1)
+    except (OSError, http.client.HTTPException) as error:
+        raise ValueError(f"cannot reach {label}; check that SecureWeb is running and listening on this port") from error
+    if len(data) > limit:
+        raise ValueError(f"{label} response exceeds the diagnostic read limit")
+    return data
+
+
+def control_json(control, path, token):
+    raw = probe(control, path, 200, token)
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError) as error:
+        raise ValueError(f"invalid JSON from {path}; check the SecureWeb control port") from error
+
+
+def doctor(args):
+    traffic, control, token = check_configuration(args.directory.expanduser().absolute())
+    print("Configuration and private token file match.")
+    failures = []
+    try:
+        if probe(traffic, "/healthz", 200).strip() != b"ok":
+            raise ValueError("unexpected /healthz response; check the SecureWeb traffic port")
+        print(f"Traffic listener ready at {LOOPBACK}:{traffic}.")
+    except ValueError as error:
+        failures.append(str(error))
+    try:
+        probe(control, "/api/health", 401)
+        health = control_json(control, "/api/health", token)
+        if not isinstance(health, dict) or health.get("status") != "ok":
+            raise ValueError("unexpected /api/health response; check the SecureWeb control service")
+        routes = control_json(control, "/api/routes", token)
+        if not isinstance(routes, list) or not all(isinstance(row, dict) and isinstance(row.get("domain"), str) for row in routes):
+            raise ValueError("unexpected /api/routes response; check the gateway version and route database")
+        print(f"Authenticated control listener ready at {LOOPBACK}:{control}. Registered routes: {len(routes)}")
+    except ValueError as error:
+        failures.append(str(error))
+    if failures:
+        raise ValueError("\n".join(failures))
+
+
 def build_binary(provided, project, name):
     if provided:
         binary = provided.expanduser().resolve()
@@ -177,7 +321,8 @@ def service(command, directory, environment):
                     process.wait()
 
 
-def request(local_port, path, method="GET", token=None, payload=None):
+@contextmanager
+def local_response(local_port, path, method="GET", token=None, payload=None):
     headers = {}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -186,12 +331,17 @@ def request(local_port, path, method="GET", token=None, payload=None):
     conn = http.client.HTTPConnection(LOOPBACK, local_port, timeout=3)
     try:
         conn.request(method, path, json.dumps(payload) if payload is not None else None, headers)
-        response = conn.getresponse()
+        with conn.getresponse() as response:
+            yield response
+    finally:
+        conn.close()
+
+
+def request(local_port, path, method="GET", token=None, payload=None):
+    with local_response(local_port, path, method, token, payload) as response:
         if not 200 <= response.status < 300:
             raise RuntimeError(f"{method} {path} returned HTTP {response.status}")
         return response.read()
-    finally:
-        conn.close()
 
 
 def wait_ready(process, local_port, path, token=None):
@@ -280,6 +430,8 @@ def main():
     create.add_argument("--allow-target", action="append", type=network, required=True, metavar="CIDR", help="allowed application guest network (repeatable)")
     create.add_argument("--gateway-port", type=port, default=4180, help="loopback HTTP port behind the TLS proxy (default 4180)")
     create.add_argument("--control-port", type=port, default=4181, help="loopback control API port (default 4181)")
+    check = commands.add_parser("doctor", help="check the generated settings and running gateway through read-only requests")
+    check.add_argument("--directory", type=Path, required=True, help="existing private directory created by init")
     preview = commands.add_parser("demo", help="try both services with a disposable Proxmox fixture on loopback")
     preview.add_argument("--secureweb", type=Path, default=ROOT.parent / "secureWeb", help="SecureWeb source checkout (default ../secureWeb beside Hostable)")
     preview.add_argument("--hostable-bin", type=Path, help="use an existing manager executable and embedded dashboard")
@@ -291,6 +443,8 @@ def main():
     try:
         if args.command == "init":
             init(args)
+        elif args.command == "doctor":
+            doctor(args)
         else:
             demo(args)
     except KeyboardInterrupt:
