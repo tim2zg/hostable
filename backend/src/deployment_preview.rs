@@ -32,11 +32,20 @@ pub async fn infrastructure(s: &AppState, p: &AnsibleDeployParams) -> Result<(),
     {
         return Err("Selected network bridge is unavailable on this node".into());
     }
-    if p.expose_secureweb && !s.secureweb.check_health().await {
-        return Err("The configured ingress gateway is unavailable".into());
+    Ok(())
+}
+
+pub async fn ingress(s: &AppState, p: &AnsibleDeployParams) -> Result<(), String> {
+    if p.expose_secureweb {
+        let domain = p
+            .secureweb_domain
+            .as_deref()
+            .ok_or("Missing ingress domain")?;
+        s.secureweb.check_new_domain(domain).await?;
     }
     Ok(())
 }
+
 async fn preview(s: &AppState, mut p: AnsibleDeployParams) -> Result<Value, String> {
     crate::ansible::validate_deploy_params(&p)?;
     if let Some(reference) = &p.recipe {
@@ -48,6 +57,7 @@ async fn preview(s: &AppState, mut p: AnsibleDeployParams) -> Result<Value, Stri
         }
     }
     p.node = Some(p.node.clone().unwrap_or_else(|| s.default_node.clone()));
+    ingress(s, &p).await?;
     infrastructure(s, &p).await?;
     let db = s.db.as_ref().ok_or("Metadata unavailable")?;
     if p.vmid != 0 {

@@ -1,10 +1,29 @@
 ---
-# Tasks for secureweb_ingress role
+- name: Check the configured SecureWeb control endpoint
+  ansible.builtin.assert:
+    that:
+      - secureweb_domain | default('') | length > 0
+      - discovered_ip | default('') | length > 0
+      - secureweb_gateway_url | length > 0
+      - secureweb_gateway_url | urlsplit('hostname') | default('', true) | length > 0
+      - not (secureweb_gateway_url | urlsplit('netloc') is search('@'))
+      - not (secureweb_gateway_url is search('[?#]'))
+      - >-
+        secureweb_gateway_url | urlsplit('scheme') == 'https' or
+        (secureweb_gateway_url | urlsplit('scheme') == 'http' and
+         secureweb_gateway_url | urlsplit('hostname') in ['127.0.0.1', '::1', 'localhost'])
+    fail_msg: Supply the route domain, guest IP and a trusted HTTPS or loopback control URL.
 
-- name: Register LXC Upstream with SecureWeb Gateway
+- name: Register the guest route with SecureWeb
+  vars:
+    token_file: "{{ lookup('ansible.builtin.env', 'SECUREWEB_GATEWAY_TOKEN_FILE') }}"
+    control_token: >-
+      {{ lookup('ansible.builtin.file', token_file) | trim if token_file
+         else lookup('ansible.builtin.env', 'SECUREWEB_GATEWAY_TOKEN') }}
   ansible.builtin.uri:
-    url: "{{ secureweb_gateway_url }}/api/routes"
+    url: "{{ secureweb_gateway_url | regex_replace('/+$', '') }}/api/routes"
     method: POST
+    headers: "{{ {'Authorization': 'Bearer ' ~ control_token} if control_token else {} }}"
     body_format: json
     body:
       domain: "{{ secureweb_domain }}"
@@ -12,17 +31,10 @@
       target_port: "{{ secureweb_port | int }}"
       service_name: "{{ lxc_hostname }}"
       vmid: "{{ lxc_vmid | int }}"
-      mode: "zero-trust"
-    validate_certs: false
+      mode: https
+    validate_certs: true
+    follow_redirects: none
+    use_proxy: "{{ secureweb_gateway_url | urlsplit('hostname') not in ['127.0.0.1', '::1', 'localhost'] }}"
+    use_netrc: false
     status_code: [200, 201, 204]
-  register: sw_register
-  ignore_errors: true
-
-- name: Log SecureWeb Registration Result
-  ansible.builtin.debug:
-    msg: >-
-      {%- if sw_register.failed | default(false) -%}
-        "SecureWeb Gateway registration skipped or endpoint unreachable at {{ secureweb_gateway_url }}. Domain {{ secureweb_domain }} will require manual route linking."
-      {%- else -%}
-        "Successfully registered {{ secureweb_domain }} -> {{ discovered_ip }}:{{ secureweb_port }} with SecureWeb Gateway!"
-      {%- endif -%}
+  no_log: true

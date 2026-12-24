@@ -42,8 +42,7 @@
 
     # SecureWeb Gateway Integration
     secureweb_enabled: "{{ expose_secureweb | default(false) }}"
-    secureweb_gateway_url: "{{ secureweb_url | default('http://127.0.0.1:3000') }}"
-    secureweb_domain: "{{ secureweb_domain | default('') }}"
+    secureweb_gateway_url: "{{ secureweb_url | default(lookup('ansible.builtin.env', 'SECUREWEB_GATEWAY_URL'), true) }}"
     secureweb_port: "{{ app_port | default(80) }}"
 
   tasks:
@@ -54,4 +53,4 @@
     - name: Register Service with SecureWeb Gateway
       ansible.builtin.include_role:
         name: secureweb_ingress
-      when: secureweb_enabled | bool and secureweb_domain | length > 0
+      when: secureweb_enabled | bool

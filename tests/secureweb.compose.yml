@@ -1,0 +1,25 @@
+services:
+  check:
+    image: python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    command: ["python", "/tests/secureweb_integration.py", "check"]
+    working_dir: /tmp
+    environment:
+      HOSTABLE_TEST_BINARY: /opt/hostable
+      NO_PROXY: "*"
+      no_proxy: "*"
+    volumes:
+      - ./:/tests:ro
+      - ../scripts/secureweb.py:/scripts/secureweb.py:ro
+      - ${HOSTABLE_TEST_BINARY:?Set HOSTABLE_TEST_BINARY}:/opt/hostable:ro
+      - ${SECUREWEB_TEST_GATEWAY_BINARY:?Set SECUREWEB_TEST_GATEWAY_BINARY}:/opt/secure-gateway:ro
+    depends_on:
+      - upstream
+  upstream:
+    image: python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    init: true
+    command: ["python", "/tests/secureweb_integration.py", "serve"]
+    volumes:
+      - ./secureweb_integration.py:/tests/secureweb_integration.py:ro
+networks:
+  default:
+    internal: true

@@ -135,8 +135,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         libc::umask(0o077);
     }
-    dotenvy::dotenv().ok();
-    dotenvy::from_path("/etc/hostable/.env").ok();
+    if let Some(config) = env::var_os("HOSTABLE_CONFIG_FILE") {
+        dotenvy::from_path(config)?;
+    } else {
+        dotenvy::dotenv().ok();
+        dotenvy::from_path("/etc/hostable/.env").ok();
+    }
 
     match &cli.command {
         Commands::Start => {

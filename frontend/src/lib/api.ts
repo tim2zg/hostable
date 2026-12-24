@@ -10,12 +10,18 @@ export function websocketUrl(path: string): string {
   url.searchParams.set('token', getToken() || '');
   return url.toString();
 }
-async function request(path: string, method = 'GET', body?: unknown, extraHeaders: Record<string,string> = {}) {
+type RequestOptions = {
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+};
+
+async function request(path: string, method = 'GET', body?: unknown, options: RequestOptions = {}) {
   const res = await fetch('/api' + path, {
     method,
+    signal: options.signal,
     headers: {
       Authorization: 'Bearer ' + getToken(),
-      ...extraHeaders,
+      ...options.headers,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -34,7 +40,8 @@ async function request(path: string, method = 'GET', body?: unknown, extraHeader
   if (data === null) throw new Error('The server returned an invalid response');
   return data;
 }
-export const apiGet = (path: string) => request(path);
-export const apiPost = (path: string, body: unknown, headers: Record<string,string> = {}) => request(path, 'POST', body, headers);
+export const apiGet = (path: string, signal?: AbortSignal) => request(path, 'GET', undefined, { signal });
+export const apiPost = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+  request(path, 'POST', body, { headers });
 export const apiPut = (path: string, body: unknown) => request(path, 'PUT', body);
 export const apiDelete = (path: string) => request(path, 'DELETE');
