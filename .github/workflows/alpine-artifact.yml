@@ -1,0 +1,69 @@
+name: Alpine manager artifact
+on:
+  push:
+    branches: [build/alpine-9aea3e2]
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and smoke test on Alpine 3.23 (amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_COMMIT: 9aea3e2dd27f852a2323aab6cbf3b0fad0c52fc2
+      BUILD_VERSION: 1.5.0+git.9aea3e2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 9aea3e2dd27f852a2323aab6cbf3b0fad0c52fc2
+          persist-credentials: false
+
+      - name: Compile the merged source using the project Dockerfile
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          docker build --target builder -f backend/Dockerfile \
+            --build-arg HOSTABLE_BUILD_VERSION="$BUILD_VERSION" \
+            --build-arg HOSTABLE_BUILD_COMMIT="$SOURCE_COMMIT" \
+            -t hostable-compiler .
+          container=$(docker create hostable-compiler /bin/true)
+          docker cp "$container:/usr/src/app/backend/target/release/backend" hostable-linux-amd64
+          docker rm "$container"
+          chmod 755 hostable-linux-amd64
+          sha256sum hostable-linux-amd64 | tee hostable-linux-amd64.sha256
+
+      - name: Verify version, dashboard and health on Alpine
+        run: |
+          set -euo pipefail
+          docker run --rm -i -e SOURCE_COMMIT -e BUILD_VERSION \
+            -v "$PWD/hostable-linux-amd64:/usr/local/bin/hostable:ro" alpine:3.23 sh -eu <<'ALPINE'
+          apk add --no-cache ca-certificates curl ansible openssh-client-default postgresql17-client \
+            openssl xz libgcc libstdc++ gnupg python3 util-linux bash coreutils
+          test "$(hostable --version)" = "hostable $BUILD_VERSION"
+          mkdir -m 700 /tmp/manager
+          cd /tmp/manager
+          export HOSTABLE_DATA_DIR=$PWD HOSTABLE_BIND=127.0.0.1 PORT=3000 PROXMOX_NODE=fixture
+          export DATABASE_URL="sqlite:///tmp/manager/hostable.db?mode=rwc"
+          hostable start >manager.log 2>&1 &
+          pid=$!
+          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:3000/api/health -o health.json
+          cat health.json
+          python3 -c 'import json, os; h=json.load(open("health.json")); assert h["status"]=="ok" and h["commit"]==os.environ["SOURCE_COMMIT"] and h["version"]==os.environ["BUILD_VERSION"]'
+          curl -fsS http://127.0.0.1:3000/ | grep -qi '<html'
+          test -s admin-token
+          kill "$pid"
+          ALPINE
+          sha256sum -c hostable-linux-amd64.sha256
+          printf 'Source commit %s\nBuild version %s\nGitHub Actions run %s\n' \
+            "$SOURCE_COMMIT" "$BUILD_VERSION" "$GITHUB_RUN_ID" > BUILD.txt
+          echo 'Development artifact. The PostgreSQL restore acceptance check has not passed.' >> BUILD.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hostable-linux-amd64-9aea3e2
+          if-no-files-found: error
+          path: |
+            hostable-linux-amd64
+            hostable-linux-amd64.sha256
+            BUILD.txt
