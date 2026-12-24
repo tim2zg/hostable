@@ -14,10 +14,11 @@ jobs:
       SOURCE_COMMIT: 9aea3e2dd27f852a2323aab6cbf3b0fad0c52fc2
       BUILD_VERSION: 1.5.0+git.9aea3e2
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: 9aea3e2dd27f852a2323aab6cbf3b0fad0c52fc2
-          persist-credentials: false
+      - name: Fetch the public source commit without submodules
+        run: |
+          git init -q .
+          git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/tim2zg/hostable.git "$SOURCE_COMMIT"
+          git checkout --detach FETCH_HEAD
 
       - name: Compile the merged source using the project Dockerfile
         run: |
