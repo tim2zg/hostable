@@ -81,7 +81,7 @@ try:
     assert guest.current(10)==release
 except om.Refused:
     print("Pre-pause API unavailable. Inspecting the remaining steps in this isolated test.",flush=True)
-    print(guest.shell("""tail -n 8 /var/log/hostable-application.log | cut -c1-110; ls -l /opt/tplink/EAPController/logs | head"""),flush=True)
+    print(guest.shell("""grep -Ei 'exception|error|denied|missing|cannot|not found|failed|unsatisfied|invalid|not permitted|no such file' /var/log/hostable-application.log | tail -n 50 | cut -c1-270; ls -l /opt/tplink/EAPController/logs | head; ls -ld /opt/tplink/EAPController/* /var/lib/omada/*; cat /etc/alpine-release"""),flush=True)
     failed_probe=True
 else:
     failed_probe=False
@@ -95,5 +95,9 @@ test ! -e /opt/tplink/.omada-download
 test -s /opt/tplink/EAPController/archive.sha256
 test -x /opt/tplink/EAPController/bin/mongod
 test "$(awk '/^Uid:/ {print $2}' /proc/$(pidof java)/status)" = 508""")
+time.sleep(15)
+print("Final code", json.loads(guest.shell(om.PROBE)).get("errorCode"))
+print(guest.shell("""grep -Ei 'exception|error|denied|missing|cannot|not found|failed|unsatisfied|invalid|not permitted|no such file' /var/log/hostable-application.log | tail -n 36 | cut -c1-270"""),flush=True)
+assert guest.current()==release
 assert not failed_probe
 print("PASS: vendor archive, real OpenRC restart, MongoDB, port 8043, properties and persistent data")
