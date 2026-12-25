@@ -29,6 +29,7 @@ mod jobs;
 mod monitoring;
 mod notifications;
 mod oci;
+mod omada;
 mod opnsense;
 mod proxmox;
 mod recipes;
@@ -247,6 +248,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/api/jobs/{id}/inspect", post(workloads::inspect))
                 .route("/api/jobs/{id}/recover", post(workloads::recover))
                 .route("/api/workloads", get(workloads::list))
+                .route("/api/workloads/{id}/omada", get(omada::status).post(omada::update))
                 .route("/api/workloads/{id}", get(workloads::get))
                 .route("/api/workloads/{id}/policy", axum::routing::put(workloads::policy))
                 .route("/api/workloads/{id}/plan", post(workloads::plan))
