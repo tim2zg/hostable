@@ -201,7 +201,19 @@ PAUSE = r"""
 cd /opt/tplink
 test "$(cat .omada-download/target)" = "$1"
 test "$(cat .omada-download/source)" = "$2"
-rc-service hostable-app stop
+# Allow Java and mongod time to checkpoint before OpenRC declares a timeout.
+if ! test -f /etc/conf.d/hostable-app; then
+    mkdir -p /etc/conf.d
+    printf '%s\n' 'retry="TERM/60"' > /etc/conf.d/hostable-app
+fi
+rc-service hostable-app stop || {
+    for i in $(seq 1 18); do
+        if ! pidof java >/dev/null && ! pidof mongod >/dev/null; then break; fi
+        sleep 1
+    done
+    if pidof java >/dev/null || pidof mongod >/dev/null; then exit 1; fi
+    rc-service hostable-app zap
+}
 n=0
 while pidof java >/dev/null || pidof mongod >/dev/null; do
     n=$((n+1))
