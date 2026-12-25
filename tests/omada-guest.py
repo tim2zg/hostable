@@ -36,8 +36,20 @@ print("PASS: release series, URL restrictions, guest identity and command scope"
 
 class Sandbox(om.Guest):
     def shell(self,script,*args,timeout=30):
-        return subprocess.check_output(["docker","exec","omada-test","/bin/sh","-ec",script,"omada",*args],
-                                       text=True,timeout=timeout)
+        try:
+            response=subprocess.check_output(["docker","exec","omada-test","/bin/sh","-ec",script,"omada",*args],
+                                             text=True,timeout=timeout)
+        except subprocess.CalledProcessError as e:
+            if script==om.PROBE:
+                print("probe return code",e.returncode,flush=True)
+            raise
+        if script==om.PROBE:
+            try:
+                obj=json.loads(response)
+                print("API",obj.get("errorCode"),list((obj.get("result") or {}).keys())[:8],flush=True)
+            except (ValueError,AttributeError):
+                print("Non-JSON API reply, length",len(response),flush=True)
+        return response
 
 guest=Sandbox("200","task")
 guest.shell("""mkdir -p /run/openrc /var/log
@@ -57,7 +69,19 @@ assert guest.current(165)==release
 guest.shell("touch /var/lib/omada/data/test-sentinel; echo '# fixture-configuration' >> /var/lib/omada/properties/omada.properties")
 # Reinstall the actual package in this disposable guest. No newer version is assumed.
 guest.shell(om.STAGE,url,release,om.PINNED[release],release,timeout=940)
-guest.run("pause",release)
+print(guest.shell("""ls -ld /opt/tplink/EAPController /opt/tplink/EAPController/data /opt/tplink/EAPController/properties /var/lib/omada/data/db/WiredTiger
+pidof java || true
+pidof mongod || true
+ls -l /opt/tplink/.omada-download
+"""),flush=True)
+try:
+    assert guest.current(10)==release
+except om.Refused:
+    print("Pre-pause API unavailable. Inspecting the remaining steps in this isolated test.",flush=True)
+    failed_probe=True
+else:
+    failed_probe=False
+guest.shell(om.PAUSE,release,release,timeout=95)
 guest.run("activate",release)
 assert guest.run("verify",release)["current"]==release
 guest.shell("""test -f /var/lib/omada/data/test-sentinel
@@ -67,4 +91,5 @@ test ! -e /opt/tplink/.omada-download
 test -s /opt/tplink/EAPController/archive.sha256
 test -x /opt/tplink/EAPController/bin/mongod
 test "$(awk '/^Uid:/ {print $2}' /proc/$(pidof java)/status)" = 508""")
+assert not failed_probe
 print("PASS: vendor archive, real OpenRC restart, MongoDB, port 8043, properties and persistent data")
