@@ -1,0 +1,50 @@
+name: Omada upgrade tests
+on:
+  push:
+    branches: [build/omada-updater]
+    paths: ['frontend/**', 'tests/omada-update-ui.mjs', 'tests/omada-guest.py', 'scripts/omada-node.py', '.github/workflows/omada-guest.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch branch snapshot
+        run: |
+          git init -q .
+          git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/tim2zg/hostable.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Type check and build the dashboard
+        working-directory: frontend
+        run: npm ci && npm run check && npm run build
+      - name: Drive Chrome against a disposable API fixture
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser"
+          cp tests/omada-update-ui.mjs tests/omada-ui.mjs tests/opnsense-ui.mjs "$RUNNER_TEMP/browser/"
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory frontend/dist &
+          server=$!
+          trap 'kill "$server"' EXIT
+          export CHROME="$(command -v google-chrome)"
+          node "$RUNNER_TEMP/browser/omada-ui.mjs"
+          node "$RUNNER_TEMP/browser/opnsense-ui.mjs"
+          node "$RUNNER_TEMP/browser/omada-update-ui.mjs"
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Fetch this branch and the matching Alpine image source
+        run: |
+          git init -q .
+          git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/tim2zg/hostable.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/tim2zg/hostable.git f24907013acc509a3199866c60d985438a2e333a
+          git checkout FETCH_HEAD -- images/omada
+      - name: Build and exercise the actual controller in isolation
+        run: |
+          set -euo pipefail
+          docker build -t omada:fixture images/omada
+          docker run --name omada-test -d --cpus 2 --memory 2g -v /var/lib/omada --entrypoint /bin/sh omada:fixture -c "sleep 1500"
+          trap 'docker rm -fv omada-test' EXIT
+          python3 tests/omada-guest.py
