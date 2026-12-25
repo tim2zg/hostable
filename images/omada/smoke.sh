@@ -8,7 +8,9 @@ docker import "$1" "$image"
 docker run --rm "$image" sh -ec '
     cat /etc/alpine-release
     java -version
-    mongod --version
+    mongod --version > /tmp/mongoversion 2>&1
+    cat /tmp/mongoversion
+    if grep -q "no version information" /tmp/mongoversion; then exit 1; fi
     test -x /sbin/init && test -x /sbin/openrc-run
     test -x /etc/runlevels/default/hostable-app
     test -x /usr/local/bin/hostable-entrypoint.sh
@@ -50,6 +52,8 @@ for round in 1 2; do
             pid=$(pidof "$app")
             test "$(awk "/^Uid:/ {print \$2}" /proc/"$pid"/status)" = 508
         done
+        grep "/lib/x86_64-linux-gnu/libcurl" /proc/$(pidof mongod)/maps | head -1
+        if grep -q musl /proc/$(pidof mongod)/maps; then exit 1; fi
         netstat -lnt | grep ":27217 " | grep "127.0.0.1:27217"
         ! netstat -lnt | grep -E "(0\.0\.0\.0|:::):?27217 "
     '
