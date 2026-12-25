@@ -52,11 +52,14 @@ for round in 1 2; do
             pid=$(pidof "$app")
             test "$(awk "/^Uid:/ {print \$2}" /proc/"$pid"/status)" = 508
         done
-        grep "/lib/x86_64-linux-gnu/libcurl" /proc/$(pidof mongod)/maps | head -1
-        if grep -q musl /proc/$(pidof mongod)/maps; then exit 1; fi
         netstat -lnt | grep ":27217 " | grep "127.0.0.1:27217"
         ! netstat -lnt | grep -E "(0\.0\.0\.0|:::):?27217 "
     '
+    docker exec --user 508:508 "$container" sh -ec '
+        cat "/proc/$(pidof mongod)/maps"
+    ' > mongo-maps
+    grep -m1 '/lib/x86_64-linux-gnu/libcurl' mongo-maps
+    if grep -q musl mongo-maps; then exit 1; fi
     if [ "$round" = 1 ]; then
         docker exec -u 508 "$container" touch /var/lib/omada/data/first-boot-marker
     else
