@@ -2,7 +2,7 @@ name: Omada upgrade tests
 on:
   push:
     branches: [build/omada-updater]
-    paths: ['frontend/**', 'tests/omada-update-ui.mjs', 'tests/omada-guest.py', 'scripts/omada-node.py', '.github/workflows/omada-guest.yml']
+    paths: ['frontend/**', 'tests/omada-update-ui.mjs', 'tests/omada-guest.py', 'scripts/omada-node.py', 'scripts/omada-start.sh', '.github/workflows/omada-guest.yml']
 permissions:
   contents: read
 jobs:

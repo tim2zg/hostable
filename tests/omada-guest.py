@@ -52,6 +52,8 @@ class Sandbox(om.Guest):
         return response
 
 guest=Sandbox("200","task")
+subprocess.run(["docker","cp","scripts/omada-start.sh","omada-test:/usr/local/bin/omada-start"],check=True)
+guest.shell("chmod 0755 /usr/local/bin/omada-start")
 guest.shell("""mkdir -p /run/openrc /var/log
 touch /run/openrc/softlevel
 cat >/etc/init.d/hostable-app <<'EOF'
@@ -65,7 +67,11 @@ error_log=/var/log/hostable-application.log
 EOF
 chmod 755 /etc/init.d/hostable-app
 rc-service hostable-app start""")
-assert guest.current(165)==release
+try:
+    assert guest.current(100)==release
+except Exception:
+    print(guest.shell("tail -n 36 /var/log/hostable-application.log | cut -c1-180"))
+    raise
 print("Second API check",flush=True)
 print(guest.shell("grep -i 'version' /opt/tplink/EAPController/bin/control.sh | head -4"),flush=True)
 print("Control response",json.loads(guest.shell(om.PROBE)).get('errorCode'),flush=True)
@@ -87,7 +93,11 @@ else:
     failed_probe=False
 guest.shell(om.PAUSE,release,release,timeout=95)
 guest.run("activate",release)
-assert guest.run("verify",release)["current"]==release
+try:
+    assert guest.run("verify",release)["current"]==release
+except Exception:
+    print(guest.shell("tail -n 42 /var/log/hostable-application.log | cut -c1-220"))
+    raise
 guest.shell("""test -f /var/lib/omada/data/test-sentinel
 test -s /var/lib/omada/data/db/WiredTiger
 test -f /var/lib/omada/properties/test-key
