@@ -1,0 +1,31 @@
+name: OPNsense dashboard and update browser tests
+on:
+  push:
+    branches: [build/opnsense]
+    paths: ['frontend/**', 'tests/opnsense-ui.mjs', '.github/workflows/opnsense-browser.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch branch snapshot
+        run: |
+          git init -q .
+          git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/tim2zg/hostable.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Type check and build the dashboard
+        working-directory: frontend
+        run: npm ci && npm run check && npm run build
+      - name: Drive Chrome against a disposable API fixture
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser"
+          cp tests/omada-ui.mjs tests/opnsense-ui.mjs "$RUNNER_TEMP/browser/"
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory frontend/dist &
+          server=$!
+          trap 'kill "$server"' EXIT
+          export CHROME="$(command -v google-chrome)"
+          node "$RUNNER_TEMP/browser/omada-ui.mjs"
+          node "$RUNNER_TEMP/browser/opnsense-ui.mjs"
