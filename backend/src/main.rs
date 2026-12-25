@@ -29,6 +29,7 @@ mod jobs;
 mod monitoring;
 mod notifications;
 mod oci;
+mod opnsense;
 mod proxmox;
 mod recipes;
 mod recovery;
@@ -235,6 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             recovery::start_scheduler(shared_state.clone());
             jobs::start_retention(shared_state.ansible.clone());
             let app = Router::new()
+                .nest("/api/opnsense", opnsense::routes())
                 .route("/api/manager/updates", get(updates::status))
                 .route("/api/manager/updates/check", post(updates::check_now))
                 .route("/api/manager/updates/policy", axum::routing::put(updates::save_policy))

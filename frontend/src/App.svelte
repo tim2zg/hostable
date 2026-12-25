@@ -5,6 +5,7 @@
   import Jobs from './lib/Jobs.svelte';
   import Workloads from './lib/Workloads.svelte';
   import Operations from './lib/Operations.svelte';
+  import OpnDashboard from './lib/OpnDashboard.svelte';
   import Converter from './lib/Converter.svelte';
   import Catalog from './lib/Catalog.svelte';
   import SecureWebGateway from './lib/SecureWebGateway.svelte';
@@ -14,7 +15,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { apiGet } from './lib/api';
 
-  const views=['dashboard','lxc','workloads','operations','converter','catalog','databases','jobs','secureweb','settings'];
+  const views=['dashboard','lxc','workloads','operations','converter','catalog','databases','jobs','secureweb','opnsense','settings'];
   const readView=()=>{const view=window.location.hash.slice(1).split('/')[0];currentView=views.includes(view)?view:'dashboard';sidebarOpen=false;};
   let currentView = 'dashboard';
   let isAuthenticated = false;
@@ -77,6 +78,7 @@
     <div class="sidebar-brand">Hostable.</div>
     <nav>
       <button class="nav-item {currentView === 'dashboard' ? 'active' : ''}" on:click={() => setView('dashboard')}>📊 Dashboard</button>
+      <button class="nav-item {currentView === 'opnsense' ? 'active' : ''}" on:click={() => setView('opnsense')}>OPNsense</button>
       <button class="nav-item {currentView === 'lxc' ? 'active' : ''}" on:click={() => setView('lxc')}>📦 LXC Manager</button>
       <button class="nav-item {currentView === 'workloads' ? 'active' : ''}" on:click={() => setView('workloads')}>Applications and updates</button>
       <button class="nav-item {currentView === 'operations' ? 'active' : ''}" on:click={() => setView('operations')}>Health and recovery</button>
@@ -95,6 +97,8 @@
   <main class="main-content">
     {#if currentView === 'dashboard'}
       {#await import('./lib/Dashboard.svelte')}<p>Loading dashboard...</p>{:then view}<svelte:component this={view.default} />{:catch error}<p>Unable to load dashboard: {error.message}</p>{/await}
+    {:else if currentView === 'opnsense'}
+      <OpnDashboard />
     {:else if currentView === 'lxc'}
       {#await import('./lib/LxcManager.svelte')}<p>Loading container manager...</p>{:then view}<svelte:component this={view.default} />{:catch error}<p>Unable to load container manager: {error.message}</p>{/await}
     {:else if currentView === 'converter'}

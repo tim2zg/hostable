@@ -25,6 +25,7 @@
   onMount(()=>{void refresh();window.addEventListener('hashchange',restoreSelection);});onDestroy(()=>{stopWatch?.();window.removeEventListener('hashchange',restoreSelection);});
 </script>
 <div class="platform"><h1>Applications and updates</h1><p class="intro">OCI images run as unprivileged LXC containers. Replace the image with a new root disk, or use an explicit package/shell update policy for an application that supports it.</p>
+<p><a href="#settings/opnsense">OPNsense firmware updates →</a></p>
 <button disabled={busy} on:click={refresh}>Refresh</button>{#if error}<p class="error" role="alert">{error}</p>{/if}
 <div class="cards">{#each rows as w}<div class="panel"><h2>{w.name}</h2><span class="badge">{w.status}</span><p>LXC {w.active.vmid} on {w.node} · {w.ip||'Address pending'}</p><code>{w.active.image||'OS template'}</code>{#if w.active.pinned_image}<p class="muted">{w.active.pinned_image}</p>{/if}{#each reports.find(r=>r.id===w.id)?.alerts||[] as alert}<p class="error">{alert}</p>{/each}<button class="secondary" on:click={()=>select(w)}>Manage updates</button></div>{/each}</div>{#if !rows.length}<p class="muted">New deployments appear here with their saved image and deployment specification. Older guests remain available in LXC Manager.</p>{/if}
 {#if selected}<div class="panel"><h2>{selected.name}: update preview</h2><a href={'#workloads/'+encodeURIComponent(selected.id)}>Application link</a>{#if selected.operation}<p class="error">Operation {selected.operation} must be resolved in Operation history before another update.</p>{/if}
