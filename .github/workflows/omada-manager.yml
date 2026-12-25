@@ -2,6 +2,7 @@ name: Hostable Omada deployment UI
 on:
   push:
     branches: [build/omada-ui]
+    paths: ["frontend/**", "backend/**", "scripts/**", "ansible/**"]
 permissions:
   contents: read
 
