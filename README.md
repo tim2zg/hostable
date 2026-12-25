@@ -4,6 +4,10 @@ Hostable is a Proxmox LXC container platform with a Rust API and an embedded Sve
 
 The local implementation includes OCI conversion, managed image replacement and rollback, guest package/script updates, durable operation recovery, health/log views, PostgreSQL hosting, encrypted backups and restore verification. Live Proxmox installation and database acceptance checks are still required before production use. See [BUILD_PLAN.md](BUILD_PLAN.md) for implementation status and remaining release gates.
 
+## Update Omada
+
+Use the [Omada setup guide](docs/OMADA.md) to enable one-click controller updates with a Proxmox backup and rollback snapshot.
+
 ## Connect OPNsense
 
 The [OPNsense setup guide](docs/OPNSENSE.md) covers the firewall dashboard, gateway health and manually confirmed firmware updates in **Settings → Portal updates**.
