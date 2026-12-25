@@ -1,0 +1,212 @@
+"""Exercise the packaged manager against a loopback HTTPS appliance. No production credentials."""
+import base64
+import json
+import os
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(sys.argv[1]).resolve()
+HELPER = ROOT / 'scripts/connect-opnsense.py'
+KEY, SECRET = secrets.token_urlsafe(24), secrets.token_urlsafe(48) + '=='
+AUTH = "Basic " + base64.b64encode(f"{KEY}:{SECRET}".encode()).decode()
+state = dict(busy=False, progress="done", installs=0, available="update", target="26.1.1",
+             denied=False, missing=False, checks=0, redirected=False)
+
+
+class Appliance(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, code, body):
+        content = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def serve(self):
+        if self.headers.get('Authorization') != AUTH or state['denied']:
+            return self.respond(403, {"error": SECRET})
+        path = self.path.removeprefix('/api/')
+        if path == 'core/firmware/status' and state['redirected']:
+            self.send_response(302)
+            self.send_header('Location', '/api/invalid')
+            self.end_headers()
+            return
+        if path == 'invalid':
+            state['followed'] = True
+        if path == 'diagnostics/system/system_resources' and state['missing']:
+            return self.respond(403, {"error": SECRET})
+        if self.command == 'POST':
+            if path == 'core/firmware/status':
+                state['checks'] += 1
+            elif path == 'core/firmware/update':
+                state['installs'] += 1
+                state['busy'] = True
+                return self.respond(200, {"status":"ok", "msg_uuid":"fixture"})
+            else:
+                state['unexpected_write'] = True
+                return self.respond(404, {})
+        package = {"name":"opnsense", "reason":"upgrade", "old":"26.1", "new":state["target"]}
+        results = {
+            'core/firmware/status': {
+                "product":{"product_version":"26.1", "product_check":{"private":SECRET}},
+                "status":state["available"], "product_target":"opnsense",
+                "all_packages":{"opnsense":package}, "status_reboot":"1",
+                "download_size":"17 MiB", "status_msg":SECRET},
+            'core/firmware/upgradestatus':{"status":state['progress'], "log":SECRET},
+            'core/firmware/running':{"status":"busy" if state['busy'] else "ready"},
+            'diagnostics/system/system_information':{"name":"edge.test", "extra":SECRET},
+            'diagnostics/system/system_time':{"uptime":"7 days","loadavg":"0.1, 0.2, 0.3"},
+            'diagnostics/system/system_resources':{"memory":{"used":1024,"total":"4096"}},
+            'routes/gateway/status':{"items":[{"name":"WAN","address":"192.0.2.1",
+                "status_translated":"Online","delay":"8 ms","loss":"0%","extra":SECRET}]},
+        }
+        self.respond(200, results[path]) if path in results else self.respond(404, {})
+
+    do_GET = do_POST = serve
+
+
+def request(path, expected=200, payload=None, auth=True):
+    conn = HTTPConnection("127.0.0.1", 3100, timeout=15)
+    headers = {"Content-Type":"application/json"}
+    if auth:
+        headers["Authorization"] = "Bearer " + Path("admin-token").read_text().strip()
+    conn.request("GET" if payload is None else "POST", "/api/" + path,
+                 None if payload is None else json.dumps(payload), headers)
+    res = conn.getresponse()
+    body = res.read().decode()
+    conn.close()
+    assert SECRET not in body and KEY not in body, "Unexpected credential exposure"
+    assert res.status == expected, (path, res.status, expected)
+    return json.loads(body) if expected == 200 else None
+
+
+@contextmanager
+def manager():
+    with open("service.log", "ab") as log:
+        p = subprocess.Popen([str(BINARY), "start"], stdout=log, stderr=log,
+            env=dict(os.environ, HOSTABLE_DATA_DIR=os.getcwd(), PORT='3100', HOSTABLE_BIND='127.0.0.1',
+                     DATABASE_URL=f"sqlite://{os.getcwd()}/test.db?mode=rwc", PROXMOX_NODE="fixture"))
+        try:
+            for _ in range(80):
+                try:
+                    request("health")
+                    break
+                except OSError:
+                    if p.poll() is not None:
+                        raise RuntimeError("Manager exited before startup")
+                    time.sleep(.2)
+            else:
+                raise RuntimeError("Startup timeout")
+            yield
+        finally:
+            p.terminate()
+            p.wait(timeout=10)
+
+
+def configure(url, *flags, valid=True):
+    cmd = [sys.executable, str(HELPER), "--url",url,"--credentials","key.txt","--data-dir",".",*flags]
+    result = subprocess.run(cmd, capture_output=True)
+    assert (result.returncode == 0) == valid
+    assert SECRET.encode() not in result.stdout + result.stderr
+    if valid:
+        assert Path('opnsense.json').stat().st_mode & 0o777 == 0o600
+
+
+def exercise(url):
+    dash = "opnsense/dashboard"
+    fw = "opnsense/firmware"
+    check, install = fw + "/check", fw + "/install"
+    configure("http://localhost", valid=False)
+    configure("https://user@localhost", valid=False)
+    configure(url)
+    with manager():
+        request(dash, 502)  # untrusted CA
+    cert = ["--ca-cert","ca.pem"]
+    configure(url, *cert, valid=False)
+    configure(url, *cert, "--replace")
+    with manager():
+        request(dash, 401, auth=False)
+        request(check, 401, {}, auth=False)
+        request(install, 401, {"review":"fake","confirmation":"UPDATE"}, auth=False)
+        data = request(dash)
+        assert data['name'] == "edge.test" and data["gateways"][0]["state"]=="Online"
+        assert data['used']=="1024" and not data["missing"]
+        state["missing"] = True
+        assert request(dash)["missing"] == ["memory"]
+        state.update(missing=False, denied=True)
+        request(dash, 502)
+        state.update(denied=False, redirected=True)
+        request(fw, 502)
+        assert not state.get("followed")
+        state["redirected"] = False
+        assert request(check, payload={})["review"] is None
+        request(install, 403, {"review":"fake","confirmation":"UPDATE"})
+    print("PASS: TLS, configuration, authorization, partial telemetry, redaction, read-only policy")
+    configure(url, *cert, "--replace", "--enable-updates")
+    with manager():
+        assert request(fw)["review"] is None
+        state["busy"]=True
+        request(check,409,{})
+        state.update(busy=False,available="upgrade")
+        assert request(check,payload={})["review"] is None
+        state["available"]="error"
+        request(check,502,{})
+        state["available"]="update"
+        plan=request(check,payload={})
+        assert plan["details"]["target"]=="26.1.1" and plan["details"]["reboot"] is True
+        assert plan["review"]
+        request(install,400,{"review":plan["review"], "confirmation":"no"})
+        state["target"]="26.1.2"
+        request(install,409,{"review":plan["review"], "confirmation":"UPDATE"})
+        assert state["installs"]==0
+        review=request(check,payload={})["review"]
+        approve={"review":review,"confirmation":"UPDATE"}
+        assert request(install,payload=approve)["phase"]=="starting"
+        request(install,409,approve)
+        assert request(fw)["phase"]=="running"
+        state["progress"]="reboot"
+        assert request(fw)["phase"]=="reboot"
+        state.update(progress="done",busy=False)
+        time.sleep(6.1)
+        assert request(fw)["phase"]=="finished"
+        request(install,409,approve)
+        assert state["installs"]==1 and not state.get("unexpected_write")
+    assert SECRET not in Path("service.log").read_text()
+    print("PASS: major upgrade exclusion, stale plan, single submission, busy, reboot and completion")
+
+
+with tempfile.TemporaryDirectory() as folder:
+    os.chdir(folder)
+    Path("key.txt").write_text(f"key={KEY}\nsecret={SECRET}\n")
+    subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+        "-keyout","ca.key","-out","ca.pem","-subj","/CN=Fixture CA",
+        "-addext","basicConstraints=critical,CA:TRUE"], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["openssl","req","-newkey","rsa:2048","-nodes","-keyout","server.key",
+        "-out","server.csr","-subj","/CN=localhost"],check=True,stderr=subprocess.DEVNULL)
+    Path("extensions").write_text("subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+    subprocess.run(["openssl","x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key",
+        "-CAcreateserial","-days","1","-out","server.crt","-extfile","extensions"],
+        check=True,stderr=subprocess.DEVNULL)
+    server=ThreadingHTTPServer(("127.0.0.1",0),Appliance)
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain("server.crt","server.key")
+    server.socket=ctx.wrap_socket(server.socket,server_side=True)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    try:
+        exercise(f"https://127.0.0.1:{server.server_port}")
+    finally:
+        server.shutdown()
+        server.server_close()
