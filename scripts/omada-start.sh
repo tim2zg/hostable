@@ -20,7 +20,7 @@ for subdir in data properties; do
     fi
 done
 mkdir -p "$state/data/db" "$state/data/pdf"
-exec java -server -Dlog4j2.configurationFile=file:/var/lib/omada/properties/log4j2.properties -Dlog4j.configurationFile=file:/var/lib/omada/properties/log4j2.properties -Xms128m -Xmx1024m -XX:ActiveProcessorCount=2 \
+exec java -server -Dlog4j2.debug=true -Dlog4j2.configurationFile=file:/var/lib/omada/properties/log4j2.properties -Dlog4j.configurationFile=file:/var/lib/omada/properties/log4j2.properties -Xms128m -Xmx1024m -XX:ActiveProcessorCount=2 \
     -XX:MaxHeapFreeRatio=60 -XX:MinHeapFreeRatio=30 -Djava.awt.headless=true \
     -Djdk.lang.Process.launchMechanism=vfork -Duser.home="$state" \
     -cp "$home/lib/*:$home/properties" com.tplink.smb.omada.starter.OmadaLinuxMain start

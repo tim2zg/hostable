@@ -102,24 +102,30 @@ class Guest:
         validate(pct("config", self.vmid), self.owner)
         return pct("exec", self.vmid, "--", "/bin/sh", "-ec", script, "omada", *args, timeout=timeout)
 
-    def current(self, wait=0):
+    def current(self, wait=0, stable=0):
         end = time.monotonic() + wait
+        first, reported = None, None
         while True:
             try:
                 data = json.loads(self.shell(PROBE))
                 if data["errorCode"] == 0:
                     value = data["result"]["controllerVer"]
                     numbers(value)
-                    return value
+                    if reported != value:
+                        first, reported = time.monotonic(), value
+                    if time.monotonic() - first >= stable:
+                        return value
+                else:
+                    first, reported = None, None
             except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                pass
+                first, reported = None, None
             if time.monotonic() >= end:
                 raise Refused("Omada HTTPS on port 8043 did not return a healthy controller version.")
             time.sleep(3)
 
     def run(self, action, target):
         if action in ("inspect", "stage"):
-            current = self.current()
+            current = self.current(wait=20 if action=="inspect" else 45)
             files = releases()
             info = offer(current, files)
             if action == "inspect":
@@ -132,19 +138,19 @@ class Guest:
                 raise Refused("Omada staging failed. Check available root space, DNS, HTTPS and package compatibility.")
         elif action == "pause":
             # Stop-mode vzdump may just have restarted the guest.
-            current = self.current(wait=145)
+            current = self.current(wait=145, stable=15)
             self.shell(PAUSE, target, current, timeout=95)
         elif action == "activate":
             self.shell(ACTIVATE, target, timeout=90)
         elif action == "verify":
-            current = self.current(wait=195)
+            current = self.current(wait=195, stable=18)
             if current != target:
                 raise Refused("Running controller version does not match the selected release.")
             return {"current": current}
         elif action == "resume":
             # A snapshot made with the application stopped may already have booted via OpenRC.
             self.shell(RESUME, timeout=45)
-            return {"current": self.current(wait=180)}
+            return {"current": self.current(wait=180, stable=18)}
         return {}
 
 

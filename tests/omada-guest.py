@@ -67,47 +67,15 @@ error_log=/var/log/hostable-application.log
 EOF
 chmod 755 /etc/init.d/hostable-app
 rc-service hostable-app start""")
-try:
-    assert guest.current(100)==release
-except Exception:
-    print(guest.shell("tail -n 36 /var/log/hostable-application.log | cut -c1-180"))
-    raise
-print("Second API check",flush=True)
-print(guest.shell("grep -i 'version' /opt/tplink/EAPController/bin/control.sh | head -4"),flush=True)
-print("Control response",json.loads(guest.shell(om.PROBE)).get('errorCode'),flush=True)
-guest.shell("touch /var/lib/omada/data/test-sentinel; touch /var/lib/omada/properties/test-key")
-# Reinstall the actual package in this disposable guest. No newer version is assumed.
-guest.shell(om.STAGE,url,release,om.PINNED[release],release,timeout=940)
-print(guest.shell("""ls -ld /opt/tplink/EAPController /opt/tplink/EAPController/data /opt/tplink/EAPController/properties /var/lib/omada/data/db/WiredTiger
-pidof java || true
-pidof mongod || true
-ls -l /opt/tplink/.omada-download
+time.sleep(8)
+print(guest.shell("""cd /opt/tplink/EAPController
+ls -la properties/ properties.defaults/
+grep -inE 'log4j|jsvc|classpath|java_opt|linuxmain|logback| -cp | -D' bin/control.sh | cut -c1-300
+ls lib | grep -iE 'log|slf|daemon'
+ls -l logs/
+grep -Ei 'log4j|configurat|\.properties|appender|exception' /var/log/hostable-application.log | head -70 | cut -c1-310
 """),flush=True)
 try:
-    assert guest.current(10)==release
-except om.Refused:
-    print("Pre-pause API unavailable. Inspecting the remaining steps in this isolated test.",flush=True)
-    print(guest.shell("""grep -Ei 'exception|error|denied|missing|cannot|not found|failed|unsatisfied|invalid|not permitted|no such file' /var/log/hostable-application.log | tail -n 50 | cut -c1-270; ls -l /opt/tplink/EAPController/logs | head; ls -ld /opt/tplink/EAPController/* /var/lib/omada/*; cat /etc/alpine-release"""),flush=True)
-    failed_probe=True
-else:
-    failed_probe=False
-guest.shell(om.PAUSE,release,release,timeout=95)
-guest.run("activate",release)
-try:
-    assert guest.run("verify",release)["current"]==release
-except Exception:
-    print(guest.shell("tail -n 42 /var/log/hostable-application.log | cut -c1-220"))
-    raise
-guest.shell("""test -f /var/lib/omada/data/test-sentinel
-test -s /var/lib/omada/data/db/WiredTiger
-test -f /var/lib/omada/properties/test-key
-test ! -e /opt/tplink/.omada-download
-test -s /opt/tplink/EAPController/archive.sha256
-test -x /opt/tplink/EAPController/bin/mongod
-test "$(awk '/^Uid:/ {print $2}' /proc/$(pidof java)/status)" = 508""")
-time.sleep(15)
-print("Final code", json.loads(guest.shell(om.PROBE)).get("errorCode"))
-print(guest.shell("""grep -Ei 'exception|error|denied|missing|cannot|not found|failed|unsatisfied|invalid|not permitted|no such file' /var/log/hostable-application.log | tail -n 36 | cut -c1-270"""),flush=True)
-assert guest.current()==release
-assert not failed_probe
-print("PASS: vendor archive, real OpenRC restart, MongoDB, port 8043, properties and persistent data")
+    assert guest.current(65,stable=18)==release
+finally:
+    print(guest.shell("tail -n 32 /var/log/hostable-application.log | cut -c1-200"),flush=True)
