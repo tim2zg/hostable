@@ -244,7 +244,7 @@ for dir in logs work; do
 done
 # Keep custom properties, certificates and the database. Seed only new files.
 for dir in properties data; do
-    su-exec omada:omada cp -Rn "EAPController/$dir.defaults/." "/var/lib/omada/$dir/"
+    rm -f "/var/lib/omada/.$dir-seeded-v2"
 done
 cp .omada-download/archive.sha256 EAPController/archive.sha256
 rc-service hostable-app start

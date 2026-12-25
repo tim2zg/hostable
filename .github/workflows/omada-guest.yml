@@ -31,6 +31,10 @@ jobs:
           node "$RUNNER_TEMP/browser/opnsense-ui.mjs"
           node "$RUNNER_TEMP/browser/omada-update-ui.mjs"
   guest:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [reinstall, patch]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -47,4 +51,4 @@ jobs:
           docker build -t omada:fixture images/omada
           docker run --init --name omada-test -d --cpus 2 --memory 2g -v /var/lib/omada --entrypoint /bin/sh omada:fixture -c "sleep 1500"
           trap 'docker rm -fv omada-test' EXIT
-          python3 tests/omada-guest.py
+          python3 tests/omada-guest.py --${{ matrix.variant }}

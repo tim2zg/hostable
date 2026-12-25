@@ -1,10 +1,8 @@
 """Isolated guest exercise using the real controller and MongoDB on Alpine."""
 import importlib.util
-import json
-import os
 from pathlib import Path
 import subprocess
-import time
+import sys
 
 spec = importlib.util.spec_from_file_location("helper", Path("scripts/omada-node.py"))
 om = importlib.util.module_from_spec(spec)
@@ -36,24 +34,28 @@ print("PASS: release series, URL restrictions, guest identity and command scope"
 
 class Sandbox(om.Guest):
     def shell(self,script,*args,timeout=30):
-        try:
-            response=subprocess.check_output(["docker","exec","omada-test","/bin/sh","-ec",script,"omada",*args],
-                                             text=True,timeout=timeout)
-        except subprocess.CalledProcessError as e:
-            if script==om.PROBE:
-                print("probe return code",e.returncode,flush=True)
-            raise
-        if script==om.PROBE:
-            try:
-                obj=json.loads(response)
-                print("API",obj.get("errorCode"),str(obj.get("msg") or obj.get("errorMsg"))[:110],list((obj.get("result") or {}).keys())[:8],flush=True)
-            except (ValueError,AttributeError):
-                print("Non-JSON API reply, length",len(response),flush=True)
-        return response
+        return subprocess.check_output(["docker","exec","omada-test","/bin/sh","-ec",script,"omada",*args],
+                                       text=True,timeout=timeout)
 
 guest=Sandbox("200","task")
 subprocess.run(["docker","cp","scripts/omada-start.sh","omada-test:/usr/local/bin/omada-start"],check=True)
 guest.shell("chmod 0755 /usr/local/bin/omada-start")
+patch = "--patch" in sys.argv
+if patch:
+    # Seed a fresh, empty volume with the previous Linux release before first startup.
+    source, release = "6.3.0.111", "6.3.0.112"
+    available=om.releases()
+    print("Testing available 6.3 packages", [v for v in available if v.startswith("6.3.")],flush=True)
+    guest.shell(om.STAGE,available[source],source,om.PINNED.get(source,"-"),source,timeout=940)
+    guest.shell("""cd /opt/tplink
+test ! -e /var/lib/omada/data
+mv EAPController fixture-original
+mv .omada-download/next EAPController
+rm -rf .omada-download""")
+    # A future release must not change the chosen fixture versions.
+    om.releases=lambda: {v:available[v] for v in (source,release)}
+else:
+    source=release
 guest.shell("""mkdir -p /run/openrc /var/log
 touch /run/openrc/softlevel
 cat >/etc/init.d/hostable-app <<'EOF'
@@ -67,15 +69,31 @@ error_log=/var/log/hostable-application.log
 EOF
 chmod 755 /etc/init.d/hostable-app
 rc-service hostable-app start""")
-time.sleep(8)
-print(guest.shell("""cd /opt/tplink/EAPController
-ls -la properties/ properties.defaults/
-grep -inE 'log4j|jsvc|classpath|java_opt|linuxmain|logback| -cp | -D' bin/control.sh | cut -c1-300
-ls lib | grep -iE 'log|slf|daemon'
-ls -l logs/
-grep -Ei 'log4j|configurat|\.properties|appender|exception' /var/log/hostable-application.log | head -70 | cut -c1-310
-"""),flush=True)
 try:
-    assert guest.current(65,stable=18)==release
-finally:
-    print(guest.shell("tail -n 32 /var/log/hostable-application.log | cut -c1-200"),flush=True)
+    assert guest.current(120,stable=18)==source
+except Exception:
+    print(guest.shell("ls -l /var/lib/omada/properties/; tail -n 22 /var/log/hostable-application.log | cut -c1-200"))
+    raise
+print('PASS: initial controller stable', source, flush=True)
+guest.shell("touch /var/lib/omada/data/test-sentinel; touch /var/lib/omada/properties/test-key")
+if patch:
+    assert guest.run("inspect","-")["target"]==release
+    guest.run("stage",release)
+else:
+    # Reinstall the 6.4 package in this disposable guest without assuming a new release.
+    guest.shell(om.STAGE,url,release,om.PINNED[release],release,timeout=940)
+guest.run("pause",release)
+guest.run("activate",release)
+try:
+    assert guest.run("verify",release)["current"]==release
+except Exception:
+    print(guest.shell("ls -l /var/lib/omada/properties/; tail -n 22 /var/log/hostable-application.log | cut -c1-200"))
+    raise
+guest.shell("""test -f /var/lib/omada/data/test-sentinel
+test -s /var/lib/omada/data/db/WiredTiger
+test -f /var/lib/omada/properties/test-key
+test ! -e /opt/tplink/.omada-download
+test -s /opt/tplink/EAPController/archive.sha256
+test -x /opt/tplink/EAPController/bin/mongod
+test "$(awk '/^Uid:/ {print $2}' /proc/$(pidof java)/status)" = 508""")
+print(f"PASS: Omada {source} -> {release}, vendor archive, real OpenRC restart, MongoDB, port 8043, properties and persistent data")
