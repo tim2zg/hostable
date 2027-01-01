@@ -1,0 +1,78 @@
+name: Omada Alpine template
+on:
+  push:
+    branches: [build/omada-alpine]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OUTPUT: alpine-3.23-omada_6.4.0.53_amd64.tar.xz
+    steps:
+      - name: Check out source without unconfigured submodules
+        run: |
+          git init -q .
+          git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/tim2zg/hostable.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51588693276
+          name: hostable-linux-amd64-9aea3e2
+          path: tools
+      - name: Verify the pinned Hostable converter
+        run: |
+          echo '372092e97f162549602c6ebf599f4825eae4774ce7b321757abbb82e753c1d8e  tools/hostable-linux-amd64' | sha256sum -c -
+          install -m755 tools/hostable-linux-amd64 ./hostable
+          ./hostable --version
+      - name: Build minimal Linux amd64 OCI image
+        run: |
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --output type=oci,dest=oci,tar=false,compression=gzip,force-compression=true images/omada
+      - name: Convert via Hostable using an ephemeral HTTPS registry
+        run: python3 images/omada/convert.py oci "$OUTPUT"
+      - name: Verify restart, dashboard, MongoDB binding and persistent data
+        run: bash images/omada/smoke.sh "$OUTPUT"
+      - name: Seal template for private transfer
+        run: |
+          sha256sum "$OUTPUT"
+          cat > recipient.pem <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIELTCCApWgAwIBAgIUSOnZdo/BWvSN2fpfXQKv1iM6qXkwDQYJKoZIhvcNAQEL
+          BQAwJjEkMCIGA1UEAwwbT25lIHRpbWUgYXJ0aWZhY3QgcmVjaXBpZW50MB4XDTI2
+          MTIyNTE5MTgyMFoXDTI2MTIzMDE5MTgyMFowJjEkMCIGA1UEAwwbT25lIHRpbWUg
+          YXJ0aWZhY3QgcmVjaXBpZW50MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKC
+          AYEAziOZ46Zt3XQ2vEypN+7nV7vvv/7YNJM0YxGCiXPtVGEoFnLA8wpwgxsz8fx7
+          +RknfewNV0koXNYZ/vW5ISOEJX1NSTKwyYNGjrdgVow2WfgcChdzZVNmsY6GTSQu
+          xGkiiGUjVfR0KB9ib+vM35VF8b/nkC5n1/1LEGEQD6xwOK2qVfNw3QI4fdkGqDdo
+          hyqxvuIJuG3Kt5or9cpXhmQIjy3DlTp3RlYhRpZjYYvsuZ8RkMKLMevTCc7eAzIa
+          iX6ePvV2pHo41e7raM4WqTmD6/nYBdWYiLqbGlMyb+FVNIwPVZu4rIeblwjrh49b
+          Y0+sxMvLvp3aCqf6PLSScELVT9iSx+4EGW0+IgjbEYvm76zcy2PtQsjlgBPLF/f9
+          UkGqaTw3wveS9/MYAsUyKDi7w1QufnvyNSz5CfCWJ/crfAFVOGKKv5penTkGb6bs
+          idfqWURxtg+R6gxxhPHle8Kx5gsGjWX9W1W2ax6Ky2cKWLbgC7H2fAc3eWndQlZz
+          zHrRAgMBAAGjUzBRMB0GA1UdDgQWBBT7YMtP+TWFTyQ3LxdOt8QSpLoeuDAfBgNV
+          HSMEGDAWgBT7YMtP+TWFTyQ3LxdOt8QSpLoeuDAPBgNVHRMBAf8EBTADAQH/MA0G
+          CSqGSIb3DQEBCwUAA4IBgQCvMPPLlz5Sn3gq9bew22B5Qlq4J2chhlTz2XwoLQf2
+          0GWK8Gc7IVkSR+sTjfPXMqLndiCjljul+TmnEzbaCTtB0xSAUs5IZ7wLFBcSKj3h
+          wnr+wfxhUEgelFTesa76qF4l5e0xyMhDMkgEHmUtQs4LkHi1T0zwE5drndPnRgR3
+          95zsDQAcfdXsE+63SvN/EBfVq22v0LAewo5cJd/X7M3rdXmx/Hxz7g3h2hvR0SPj
+          xi3a1BAndFpJd/TbgRYKu9va96Nw/x9Z0s24fUE5tbTB28MNN7gQ7u0x39uEv5+p
+          OT/Eol/L2WldGqC5fECQcRrjLPuzBgd/qi7Nqm0C44zYc3ZPf0cQc8B1gA+EwusN
+          gsWSWr+5gZ+hw2mgCJLbZVMFPZ3ZlDECokR2QKTUcEFdvVklDaEAm2GwKc74nLoA
+          U4KoDLoZMn5HWz31MIc7IukTUBFA++JpHcvegWXXAft9FL+7GPL6LSl8Z187e7qk
+          kgypjB7fGMC3HYXuqAb1Q90=
+          -----END CERTIFICATE-----
+          PEM
+          openssl cms -encrypt -aes-256-cbc -binary -outform DER -stream -in "$OUTPUT" -out template.cms recipient.pem
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sealed-omada-6.4.0.53
+          path: template.cms
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
