@@ -4,7 +4,7 @@ Use **Applications and updates → Update Omada** on a managed Alpine controller
 
 ## Configure once
 
-This helper supports an Alpine Hostable manager and an unprivileged Omada LXC on the same Proxmox node. Use the Alpine Omada template from the **Container recipes** wizard. It must have a managed, writable `mp0` at `/var/lib/omada` with backup inclusion enabled. The manager needs Proxmox rights for guest backup, power, snapshots and rollback. Ensure Proxmox has a backup destination and snapshot-capable storage for both disks.
+This helper supports an Alpine Hostable manager and an unprivileged Omada LXC on the same Proxmox node. Use the Alpine Omada template from the **Templates** wizard. It must have a managed, writable `mp0` at `/var/lib/omada` with backup inclusion enabled. The manager needs Proxmox rights for guest backup, power, snapshots and rollback. Ensure Proxmox has a backup destination and snapshot-capable storage for both disks.
 
 Back up your controller, review `scripts/enable-omada.sh`, `scripts/omada-node.py` and `scripts/omada-start.sh` and run the following once as root on that node, replacing the arguments. Use the node address as seen from the manager.
 
@@ -22,7 +22,7 @@ Choose backup storage if several destinations exist. Hostable remembers the sele
 
 The job stages the application, runs a stop-mode Proxmox backup, waits for Omada, stops the service cleanly, snapshots both disks, replaces the application and checks the HTTPS API for the exact target version. The guest ID, network settings and managed data volume stay in place. Reserve the controller's address if using DHCP. Expect a management interruption.
 
-If activation or health verification fails, Hostable attempts to restore the snapshot, then restarts and checks the original controller. Keep independent controller exports. Review retained snapshots and backups for disk usage. Inspect any interrupted recovery in **Operation history** before taking further action.
+If activation or health verification fails, Hostable attempts to restore the snapshot, then restarts and checks the original controller. Keep independent controller exports. Review retained snapshots and backups for disk usage. Inspect any interrupted recovery in **Activity** before taking further action.
 
 Only newer releases in the same major and minor series are eligible. Changes of release series may require migration steps. Java, Alpine and MongoDB updates remain separate. Downloads are restricted to HTTPS links on TP-Link's official host with the expected filename, package layout and embedded version. The baseline archive has a pinned digest. Future unpinned releases rely on the vendor HTTPS connection. Their recorded hashes are for auditing.
 

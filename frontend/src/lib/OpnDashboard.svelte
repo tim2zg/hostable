@@ -15,17 +15,26 @@
     ? Math.round(100*Number(data.used)/Number(data.total)) : null;
   $: online=(data?.gateways||[]).filter(healthy).length;
   $: available=['update','upgrade'].includes(data?.firmware||'');
+  const controller = new AbortController();
   async function refresh(){
     if(busy)return;
     busy=true;
-    try{data=await apiGet('/opnsense/dashboard');error='';}
-    catch(e:any){error=e.message;}
+    try{data=await apiGet('/opnsense/dashboard', controller.signal);error='';}
+    catch(e:any){if (!controller.signal.aborted) error=e.message;}
     finally{busy=false;}
   }
-  onMount(()=>{
-    void refresh();
-    const timer=setInterval(()=>{if(!document.hidden && data?.configured!==false)void refresh();},compact?60000:30000);
-    return ()=>clearInterval(timer);
+  onMount(() => {
+    function check() {
+      if (!document.hidden && data?.configured !== false) void refresh();
+    }
+    check();
+    const timer = setInterval(check, compact ? 60000 : 30000);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      clearInterval(timer);
+      controller.abort();
+      document.removeEventListener('visibilitychange', check);
+    };
   });
 </script>
 
@@ -37,15 +46,15 @@
       {:else if data}
         <span>{data.name||'Firewall'} · {data.version||'Version unavailable'}</span>
         {#if data.gateways.length}<span class:warn={online<data.gateways.length}>{online}/{data.gateways.length} gateways online</span>{/if}
-        {#if available}<a href="#settings/opnsense">Review firmware →</a>{/if}
+        {#if available}<a href="#workloads/opnsense">Review firmware →</a>{/if}
       {/if}
     </div>
   {/if}
 {:else}
   <section class="platform" aria-label="OPNsense dashboard">
-    <header>
+    <header class="page-head">
       <div><h1>OPNsense</h1><p class="muted">Firewall and gateway health</p></div>
-      <div><a href="#settings/opnsense">Firmware updates →</a>
+      <div class="actions"><a href="#workloads/opnsense">Firmware updates →</a>
         <button class="secondary" disabled={busy} on:click={refresh}>{busy?'Refreshing…':'Refresh'}</button></div>
     </header>
     {#if error}<p class="error" role="alert">{error} {data?.configured?'Showing the last successful reading.':''}</p>{/if}
@@ -60,7 +69,7 @@
         {#if data.missing.length}<p class="warn">Unavailable — {data.missing.join(', ')}. Check the API account permissions.</p>{/if}
         <div class="metrics">
           <div>Firmware<strong>{data.version||'—'}</strong>
-            {#if available}<a href="#settings/opnsense">Update available</a>
+            {#if available}<a href="#workloads/opnsense">Update available</a>
             {:else if data.firmware==='error'}<span class="warn">Check firmware</span>{/if}
           </div>
           <div>Uptime<strong>{data.uptime||'—'}</strong></div>
@@ -87,26 +96,99 @@
         {:else}<p class="muted">No gateway readings available.</p>{/if}
       </div>
     {:else if data}
-      <div class="panel"><h2>Connect a firewall</h2>
-        <p>Generate a dedicated OPNsense API key and download its credentials file. On the Hostable manager, run <code>python3 connect-opnsense.py</code> and restart Hostable.</p>
-        <p>The connection uses <code>opnsense.json</code> in the manager data directory. Firmware installation is disabled by default.</p>
-        <a href="https://docs.opnsense.org/development/how-tos/api.html" target="_blank" rel="noreferrer">OPNsense API setup ↗</a>
+      <div class="panel connection">
+        <div class="row">
+          <h2>Connect a firewall</h2>
+          <span class="badge">Setup required</span>
+        </div>
+        <p class="muted">Track uptime, memory, gateway latency and firmware from Hostable.</p>
+        <ol>
+          <li>
+            <strong>Create a dedicated OPNsense API account</strong>
+            <p>Grant access to the dashboard, gateway status and firmware as needed. Generate an
+              <a href="https://docs.opnsense.org/development/how-tos/api.html" target="_blank" rel="noreferrer">API key ↗</a>
+              and keep the credentials file private.</p>
+          </li>
+          <li>
+            <strong>Connect from the Hostable manager</strong>
+            <p>Run this in the Hostable checkout. Replace the example URL and data directory with your own.</p>
+            <pre>python3 scripts/connect-opnsense.py --data-dir /etc/hostable --url https://firewall.example.org</pre>
+            <p>Enter the API key and secret when prompted. For a private CA, add <code>--ca-cert /path/to/ca.pem</code>.</p>
+          </li>
+          <li>
+            <strong>Restart Hostable and refresh this page</strong>
+            <p>Hostable reads <code>opnsense.json</code> at startup. Firmware installation stays disabled by default.</p>
+          </li>
+        </ol>
       </div>
+    {:else if !error}
+      <p class="muted" role="status">Checking firewall connection…</p>
     {/if}
   </section>
 {/if}
 
 <style>
-  header,.summary{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}
-  .summary{padding:1rem 1.3rem;border:1px solid #334155;background:#152236;border-radius:.75rem;margin:0 0 1rem;color:#cbd5e1}
-  h1,h2,header p{margin:.25rem 0}
-  h2{font-size:1.2rem;overflow-wrap:anywhere}
-  a{color:#7dd3fc;text-underline-offset:.25em}
-  button{margin-left:.7rem!important}
-  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));gap:1rem;margin-top:1.4rem}
-  .metrics>div{background:#1e293b;border-radius:.65rem;padding:1.1rem;color:#a6b8ce;font-size:.9rem}
-  strong{display:block;color:#f1f5f9;font-size:1.28rem;font-variant-numeric:tabular-nums;margin:.65rem 0;overflow-wrap:anywhere}
-  progress{display:block;width:100%;height:.55rem;accent-color:#38bdf8;margin-bottom:.55rem}
-  .warn{color:#fbbf24}.good{color:#5eead4}
-  table{margin-top:.8rem;white-space:nowrap}
+  header, .summary, .row, .actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .summary {
+    padding: 13px 16px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    border-radius: 10px;
+    margin-bottom: 16px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  h2, .connection { overflow-wrap: anywhere; }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(min(175px,100%),1fr));
+    gap: 20px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    margin-top: 18px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .metrics strong {
+    display: block;
+    color: var(--text);
+    font-size: 19px;
+    font-variant-numeric: tabular-nums;
+    margin: 5px 0;
+    overflow-wrap: anywhere;
+  }
+  progress { display: block; width: 100%; height: 6px; accent-color: var(--accent); margin-bottom: 6px; }
+  .warn { color: var(--warn); }
+  .good { color: var(--accent); }
+  table { margin-top: 12px; white-space: nowrap; }
+  .connection ol { margin: 20px 0 0; padding: 0; list-style: none; counter-reset: step; }
+  .connection li {
+    position: relative;
+    padding: 16px 0 0 40px;
+    border-top: 1px solid var(--line);
+    margin-top: 16px;
+    counter-increment: step;
+  }
+  .connection li::before {
+    content: counter(step);
+    position: absolute;
+    top: 16px;
+    left: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    width: 26px;
+    height: 26px;
+    background: var(--raised);
+    color: var(--accent);
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .connection p { color: var(--muted); margin: 5px 0 0; max-width: 76ch; }
 </style>

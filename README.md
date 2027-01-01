@@ -4,13 +4,23 @@ Hostable is a Proxmox LXC container platform with a Rust API and an embedded Sve
 
 The local implementation includes OCI conversion, managed image replacement and rollback, guest package/script updates, durable operation recovery, health/log views, PostgreSQL hosting, encrypted backups and restore verification. Live Proxmox installation and database acceptance checks are still required before production use. See [BUILD_PLAN.md](BUILD_PLAN.md) for implementation status and remaining release gates.
 
+## Using the dashboard
+
+Open **Overview** to see current node capacity, a one-hour trend where available, and guest pressure. Click a resource to rank guests by that metric. Use **Ctrl K** or **⌘ K** to jump to a page, VM or container by name or ID. Guest detail links use `#lxc/<vmid>`. VMs are visible for monitoring. Lifecycle, snapshot and terminal controls are for LXCs.
+
+**Docker to LXC** accepts a Linux image reference or a Docker pull command. Use **Quick preview** to check the resolved image and placement, then adjust CPU, memory, networking and persistent volumes before deploying. **Settings** saves preferred storage pools and network bridge in this browser. Existing deployment drafts keep their own selections.
+
+For an audit-only Proxmox token, set `HOSTABLE_PVE_READ_ONLY=true` in the manager environment and restart the manager. Hostable then shows read-only access and suppresses Proxmox write controls. Proxmox token permissions enforce the restriction. The flag does not grant or revoke permissions or control separate OPNsense and SecureWeb credentials.
+
+**Updates** separates managed applications from the Hostable manager and OPNsense firmware. Existing guests do not automatically become managed applications.
+
 ## Update Omada
 
 Use the [Omada setup guide](docs/OMADA.md) to enable one-click controller updates with a Proxmox backup and rollback snapshot.
 
 ## Connect OPNsense
 
-The [OPNsense setup guide](docs/OPNSENSE.md) covers the firewall dashboard, gateway health and manually confirmed firmware updates in **Settings → Portal updates**.
+The [OPNsense setup guide](docs/OPNSENSE.md) covers the firewall dashboard, gateway health and manually confirmed firmware updates in **Updates**.
 
 ## Try Hostable with SecureWeb
 
@@ -20,7 +30,7 @@ With the matching SecureWeb checkout next to Hostable and the build prerequisite
 python3 scripts/secureweb.py demo --secureweb ../secureWeb
 ```
 
-The demo starts both services on loopback, uses a disposable Proxmox fixture and checks that Hostable can manage a route. Open the dashboard at the address it prints, sign in, and choose **SecureWeb Gateway**. For a permanent connection to your guests, follow the [setup guide](docs/SECUREWEB.md).
+The demo starts both services on loopback, uses a disposable Proxmox fixture and checks that Hostable can manage a route. Open the dashboard at the address it prints, sign in, and choose **SecureWeb**. For a permanent connection to your guests, follow the [setup guide](docs/SECUREWEB.md).
 
 ## Build and run locally
 
@@ -94,7 +104,7 @@ Registry pulls use verified HTTPS. For a private registry CA, set `HOSTABLE_OCI_
 
 The catalog uses immutable JSON recipes with an ID/version, image, required environment keys, persistent volumes, health check and update policy. Import a new version to change a recipe. The Nginx entry is a candidate pending Proxmox smoke testing. Multi-image filesystem merging is disabled. Deploy dependent services separately and wire them through their documented network interfaces.
 
-Lifecycle and snapshot operations resolve the resource's actual node and reject QEMU resources. They also refuse containers without a Hostable ownership marker unless `HOSTABLE_ALLOW_UNMANAGED_LXC=true` is set explicitly; manage unowned guests in Proxmox instead. The LXC Manager exposes console transport. Applications and updates exposes managed revisions, logs and update previews. Legacy `update-lxc` and automatic `manage` recreation remain disabled; use the managed update workflow below.
+Lifecycle and snapshot operations resolve the resource's actual node and reject QEMU resources. They also refuse containers without a Hostable ownership marker unless `HOSTABLE_ALLOW_UNMANAGED_LXC=true` is set explicitly; manage unowned guests in Proxmox instead. The Guests page exposes console transport. The Updates page exposes managed revisions, logs and update previews. Legacy `update-lxc` and automatic `manage` recreation remain disabled; use the managed update workflow below.
 
 ### Reviewed deployment and request retries
 
@@ -112,7 +122,7 @@ Job summaries and events use indexed metadata tables; existing history is migrat
 
 The existing converter in `backend/src/oci.rs` extracts an OCI image and generates an LXC template. Deployment and replacement now record the selected Linux amd64 manifest digest, so the reviewed image stays fixed even if its tag moves. A Dockerfile must first be built and pushed to an accessible registry; `hostable deploy --file` accepts the deployment JSON above and submits a real manager job.
 
-Each managed application has a stable workload ID, initially its first VMID. Its active VMID can change after replacement. In **Applications and updates**, choose an image, review the plan, then apply it. A plan expires after one hour and becomes invalid if the active revision, Proxmox configuration, health check or update policy changes.
+Each managed application has a stable workload ID, initially its first VMID. Its active VMID can change after replacement. In **Updates**, choose an image, review the plan, then apply it. A plan expires after one hour and becomes invalid if the active revision, Proxmox configuration, health check or update policy changes.
 
 Image replacement converts the pinned image using the existing converter and prepares a stopped LXC with a new root disk. The cutover stops both guests, transfers managed persistent volumes on the same node, preserves the original net0 configuration/address/MAC, starts the replacement, checks health and updates configured ingress. The previous root disk stays available with boot-at-host-start disabled. A rollback plan transfers current persistent data to the retained previous root and verifies it again. Files outside persistent mounts remain only in their old root disk; schema changes in persistent data require a compatible application or a backup restore.
 
@@ -195,7 +205,7 @@ Logical backups continue to restore at dump boundaries. Full WAL/PITR recovery i
 
 Every push to `main` runs validation, then builds and publishes the Linux amd64 manager, a SHA-256 checksum and `hostable-linux-amd64.sigstore.json` build-provenance bundle. Automatic release tags use the Cargo major/minor version and the Release workflow run number, such as `v1.5.20`. Stable version tags and manual runs on `main` also build releases. The binary reports its release version and source commit through `--version` and `/api/health`.
 
-Use **Settings → Portal updates** to check releases, install a reviewed version, or enable automatic installation. Installed managers check every six hours by default; automatic installation is opt-in. `install_in_lxc.sh` enables the service updater and installs Python and the required process tools. Existing installations need to run that installer once to obtain this functionality; configuration and credentials are preserved. Source and Docker deployments update through their deployment tools.
+Use **Updates** to check releases, install a reviewed version, or enable automatic installation. Installed managers check every six hours by default; automatic installation is opt-in. `install_in_lxc.sh` enables the service updater and installs Python and the required process tools. Existing installations need to run that installer once to obtain this functionality; configuration and credentials are preserved. Source and Docker deployments update through their deployment tools.
 
 Self-updates support Linux amd64 systemd/OpenRC services installed at `/usr/local/bin/hostable`, with SQLite metadata inside the manager data directory. The updater validates stable versions, repository asset URLs, checksum, ELF architecture, Sigstore build provenance and the binary's reported version. It waits for active jobs, pauses new operations and API changes, then launches a separate worker to stop the service, save the binary and a consistent metadata/configuration backup, install the candidate and check its running version and authenticated readiness. Failed readiness restores the previous binary, metadata, credentials and certificates. PostgreSQL platform metadata requires a manual upgrade with its own backup procedure.
 

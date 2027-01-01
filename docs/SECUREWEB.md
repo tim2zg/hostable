@@ -18,7 +18,7 @@ From the Hostable checkout, run:
 python3 scripts/secureweb.py demo --secureweb ../secureWeb
 ```
 
-The launcher starts a real manager and gateway with temporary storage and a disposable Proxmox fixture. It checks that the manager can create, read and remove a sample route. Visit the printed dashboard address and open **SecureWeb Gateway**. Stop the launcher to discard the demo. To run just the check and exit, add `--check`. The sample address is reserved for documentation. The Docker test below exercises forwarding to a live HTTP service.
+The launcher starts a real manager and gateway with temporary storage and a disposable Proxmox fixture. It checks that the manager can create, read and remove a sample route. Visit the printed dashboard address and open **SecureWeb**. Stop the launcher to discard the demo. To run just the check and exit, add `--check`. The sample address is reserved for documentation. The Docker test below exercises forwarding to a live HTTP service.
 
 ## Connect a guest network
 
@@ -51,7 +51,7 @@ The launcher starts a real manager and gateway with temporary storage and a disp
 
    For an installed Linux service, add the generated settings to its service environment and restart it. With systemd, an additional `EnvironmentFile=/absolute/path/to/hostable.env` in the manager's `[Service]` section keeps its existing Proxmox settings. Give the gateway its own `gateway.env` through its service manager. Both processes need read access to the token, and the gateway needs write access to the route database directory.
 
-5. Open **SecureWeb Gateway** in Hostable. Once connected, register a guest using its public hostname, VMID, internal IP and HTTP port. You can also select SecureWeb exposure in the deploy form. A connected status confirms the authenticated management connection.
+5. Open **SecureWeb** in Hostable. Once connected, register a guest using its public hostname, VMID, internal IP and HTTP port. You can also select SecureWeb exposure in the deploy form. A connected status confirms the authenticated management connection.
 6. Point the public hostname's DNS at your TLS edge and configure that edge to preserve the HTTP `Host` header and forward application traffic to port **4180**. Keep the management port **4181** on loopback. Open the guest's public HTTPS URL to verify DNS, the certificate and the application's response. Ordinary guest routes carry HTTP between SecureWeb and the guest. The Nextcloud Desktop encrypted transport uses its own connector and device profile.
 
 ## Check a connection

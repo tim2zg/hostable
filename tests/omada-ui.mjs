@@ -11,13 +11,14 @@ const volid = 'templates:vztmpl/alpine-3.23-omada_6.4.0.53_amd64.tar.xz'
 let preview, submitted, key, available = false
 const pool = storage => ({storage, active: 1, content:'rootdir'})
 const fixtures = {
-  '/verify': {valid:true}, '/recipes': [], '/databases': [],
+  '/verify': {valid:true,readOnly:false}, '/stats':{nodes:[],guests:[],readOnly:false}, '/recipes': [], '/databases': [],
   '/nodes': {default_node:'testnode',data:[{node:'testnode'}]},
   '/node/bridges': ['testbr0'],
   '/node/storages': {data:[pool('root'),pool('fast'),{storage:'templates',content:'vztmpl',active:1}]},
   '/jobs/task': {status:'succeeded',events:[]}
 }
 await page.addInitScript(() => localStorage.setItem('hostable_token','test-fixture'))
+await page.routeWebSocket('**/api/ws/**', () => {})
 await page.route('**/api/**', async route => {
   const req=route.request()
   const path=new URL(req.url()).pathname.slice(4)

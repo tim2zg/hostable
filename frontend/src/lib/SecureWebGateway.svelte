@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { apiGet, apiPost, apiDelete } from './api';
+  import { stats } from './access';
+  import Icon from './Icon.svelte';
+  import GatewayHelp from './GatewayHelp.svelte';
 
   type Route = {
     domain: string;
@@ -35,7 +38,8 @@
   let mounted = false;
 
   let dialog: HTMLDialogElement;
-  let editing: Route | null = null;
+  let original: Route | null = null;
+  let action: 'add' | 'edit' | 'duplicate' | 'remove' = 'add';
   let domain = '';
   let address = '';
   let port: number | undefined = 80;
@@ -43,10 +47,29 @@
   let serviceName = '';
   let formError = '';
   let saving = false;
-  let removingDomain = '';
+  let view: 'routes' | 'diagnostics' | 'setup' = 'routes';
+  let query = '';
+  let guest = '';
+  let order = 'domain';
 
-  $: canManage = status?.connected === true && status.routes_source === 'live' && !refreshError;
-  $: busy = loading !== null || saving || removingDomain !== '';
+  const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+  $: guests = new Map(($stats?.guests ?? []).map(g => [g.vmid, g]));
+  $: routes = status?.routes ?? [];
+  $: vmids = [...new Set(routes.map(route => route.vmid))].sort((a, b) => a - b);
+  $: filtered = routes.filter(route => (!guest || String(route.vmid) === guest) &&
+    [route.domain, route.service_name, upstream(route), route.vmid, guests.get(route.vmid)?.name]
+      .join(' ').toLowerCase().includes(query.trim().toLowerCase())
+  ).sort((a, b) => {
+    if (order === 'guest') return a.vmid - b.vmid || collator.compare(a.domain, b.domain);
+    if (order === 'service') return collator.compare(a.service_name, b.service_name);
+    return collator.compare(a.domain, b.domain);
+  });
+  $: selectedGuest = vmid ? guests.get(vmid) : undefined;
+  $: connection = refreshError ? 'Status unknown' : !status ? 'Checking…'
+    : !status.configured ? 'Setup required' : status.connected ? 'Connected' : 'Disconnected';
+
+  $: canManage = status?.configured === true && status.connected && status.routes_source === 'live' && !refreshError;
+  $: busy = loading !== null || saving;
 
   function message(error: unknown) {
     return error instanceof Error ? error.message : String(error);
@@ -72,29 +95,40 @@
   }
 
   async function refresh() {
-    if (loading) return;
+    if (loading) return false;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 20000);
     loading = controller;
     try {
       const snapshot: GatewayStatus = await apiGet('/secureweb/status', controller.signal);
-      if (!mounted) return;
+      if (!mounted) return false;
       if (!Array.isArray(snapshot.routes)) throw new Error('Hostable returned an invalid gateway status.');
+      if (!snapshot.configured && view === 'routes') view = 'setup';
+      else if (snapshot.configured && status && !status.configured) view = 'routes';
+      if (guest && !snapshot.routes.some(route => String(route.vmid) === guest)) guest = '';
       status = snapshot;
       checkedAt = new Date();
       refreshError = '';
+      return snapshot.configured && snapshot.connected && snapshot.routes_source === 'live';
     } catch (error) {
       if (mounted) refreshError = controller.signal.aborted ? 'The status check timed out.' : message(error);
+      return false;
     } finally {
       window.clearTimeout(timeout);
       loading = null;
     }
   }
 
-  function openRouteEditor(route: Route | null) {
+  function resetFilters() {
+    query = '';
+    guest = '';
+  }
+
+  async function openDialog(next: typeof action, route: Route | null = null) {
     if (!canManage || busy) return;
-    editing = route;
-    domain = route?.domain ?? '';
+    action = next;
+    original = route;
+    domain = next === 'duplicate' ? '' : route?.domain ?? '';
     address = route?.target_ip ?? '';
     port = route?.target_port ?? 80;
     vmid = route?.vmid;
@@ -102,20 +136,39 @@
     formError = '';
     actionError = '';
     notice = '';
-    dialog.showModal();
+    await tick();
+    if (mounted) dialog.showModal();
+  }
+
+  // Edits and removals act on a known route. Recheck it before writing
+  // in case another operator changed the target while this page was open.
+  async function stillCurrent(route: Route) {
+    const live = await refresh();
+    if (!mounted) return false;
+    const current = status?.routes.find(item => item.domain === route.domain);
+    if (live && current && current.vmid === route.vmid &&
+        current.target_ip === route.target_ip && current.target_port === route.target_port &&
+        current.service_name === route.service_name && current.created_at === route.created_at &&
+        current.mode === route.mode) return true;
+
+    dialog.close();
+    actionError = live
+      ? 'This route changed. Review the latest details before trying again.'
+      : 'Could not confirm the current route. Reconnect the gateway before trying again.';
+    return false;
   }
 
   async function saveRoute() {
-    if (!canManage || busy) return;
+    if (!canManage || busy || action === 'remove') return;
 
     const hostname = domain.trim().toLowerCase();
     const ip = address.trim();
     const name = serviceName.trim() || hostname.split('.')[0];
-    if (hostname.length > 253 || !hostname.split('.').every(label => domainLabel.test(label))) {
+    if (hostname.length > 253 || !hostname.includes('.') || !hostname.split('.').every(label => domainLabel.test(label))) {
       formError = 'Enter a DNS hostname, such as nextcloud.example.com.';
       return;
     }
-    if (!editing && status?.routes.some(route => route.domain.toLowerCase() === hostname)) {
+    if (action !== 'edit' && status?.routes.some(route => route.domain.toLowerCase() === hostname)) {
       formError = 'This hostname already has a route. Open that route with Edit to change it.';
       return;
     }
@@ -143,15 +196,17 @@
       service_name: name,
       vmid,
       mode: 'https',
-      created_at: editing?.created_at,
+      created_at: action === 'edit' ? original?.created_at : undefined,
     };
     formError = '';
     saving = true;
     try {
-      await apiPost('/secureweb/routes', route);
+      if (action === 'edit' && original && !await stillCurrent(original)) return;
+      await apiPost('/secureweb/routes', route, action === 'edit' ? {} : { 'X-Hostable-Create-Only': 'true' });
       if (!mounted) return;
-      notice = editing ? 'Saved changes to ' + hostname + '.' : 'Registered ' + hostname + '.';
-      saving = false;
+      resetFilters();
+      view = 'routes';
+      notice = action === 'edit' ? 'Saved changes to ' + hostname + '.' : 'Registered ' + hostname + '.';
       dialog.close();
       await refresh();
     } catch (error) {
@@ -161,20 +216,21 @@
     }
   }
 
-  async function removeRoute(route: Route) {
-    if (!canManage || busy || !window.confirm('Remove the ingress route for ' + route.domain + '?')) return;
-    removingDomain = route.domain;
-    actionError = '';
-    notice = '';
+  async function removeRoute() {
+    if (!canManage || busy || !original || action !== 'remove') return;
+    formError = '';
+    saving = true;
     try {
-      await apiDelete('/secureweb/routes/' + encodeURIComponent(route.domain));
+      if (!await stillCurrent(original)) return;
+      await apiDelete('/secureweb/routes/' + encodeURIComponent(original.domain));
       if (!mounted) return;
-      notice = 'Removed ' + route.domain + '.';
+      notice = 'Removed ' + original.domain + '.';
+      dialog.close();
       await refresh();
     } catch (error) {
-      if (mounted) actionError = message(error);
+      if (mounted) formError = message(error);
     } finally {
-      removingDomain = '';
+      saving = false;
     }
   }
 
@@ -188,116 +244,151 @@
   });
 </script>
 
-<div class="platform gateway">
-  <header class="section-heading">
+<div class="gateway">
+  <header class="page-head">
     <div>
       <h1>SecureWeb Gateway</h1>
-      <p class="muted">Manage HTTPS ingress for your applications.</p>
+      <p class="muted">Connect public hostnames to HTTP services on your guests.</p>
     </div>
-    <button type="button" class="secondary" disabled={busy} on:click={refresh}>{loading ? 'Refreshing…' : 'Refresh'}</button>
+    <div class="actions">
+      <button class="secondary" disabled={busy} on:click={refresh}>
+        <Icon name="refresh" size={15} /> {loading ? 'Refreshing…' : 'Refresh'}
+      </button>
+      {#if canManage}
+        <button class="primary" disabled={busy} on:click={() => openDialog('add')}>
+          <Icon name="plus" size={16} /> Add route
+        </button>
+      {/if}
+    </div>
   </header>
 
-  <section class="panel connection" aria-labelledby="gateway-connection">
-    <h2 id="gateway-connection">Gateway connection</h2>
-    {#if refreshError}
-      <p class="error" role="status">Could not refresh gateway status. {refreshError}</p>
-    {/if}
-    {#if status}
-      <dl>
-        <div>
-          <dt>Status</dt>
-          <dd class:online={canManage} class:attention={!canManage}>
-            {refreshError ? 'Status unknown' : !status.configured ? 'Setup required' : status.connected ? 'Connected' : 'Disconnected'}
-          </dd>
+  <section class="panel overview" aria-label="Gateway connection">
+    <dl>
+      <div>
+        <dt>Management API</dt>
+        <dd class:connected={canManage} class:attention={!canManage && !loading} role="status">
+          <span class="dot"></span>{connection}
+        </dd>
+      </div>
+      {#if status?.gateway_url}
+        <div><dt>Endpoint</dt><dd><code>{status.gateway_url}</code></dd></div>
+      {/if}
+      {#if status?.configured && status.routes_source !== 'unavailable'}
+        <div><dt>{canManage ? 'Confirmed routes' : 'Cached routes'}</dt>
+          <dd>{routes.length} <small>across {vmids.length} {vmids.length === 1 ? 'guest' : 'guests'}</small></dd>
         </div>
-        {#if status.gateway_url}
-          <div><dt>Management endpoint</dt><dd><code>{status.gateway_url}</code></dd></div>
-        {/if}
-        {#if canManage}
-          <div><dt>Confirmed routes</dt><dd>{status.routes.length}</dd></div>
-        {/if}
-      </dl>
-      {#if status.problem && status.configured && !refreshError}
-        <p class="error" role="status">{status.problem}</p>
-        {#if !status.connected}
-          <details>
-            <summary>Check a local gateway installation</summary>
-            <p>On the gateway host, run this from the Hostable checkout with the directory you used for setup.</p>
-            <pre>python3 scripts/secureweb.py doctor --directory ~/.config/hostable-secureweb</pre>
-          </details>
-        {/if}
       {/if}
       {#if checkedAt}
-        <p class="muted">Last checked <time datetime={checkedAt.toISOString()}>{checkedAt.toLocaleString()}</time></p>
+        <div><dt>Last checked</dt><dd><time datetime={checkedAt.toISOString()}>{checkedAt.toLocaleTimeString()}</time></dd></div>
       {/if}
-    {:else if !refreshError}
-      <p class="muted" role="status">Checking gateway connection…</p>
+    </dl>
+    {#if refreshError || (status?.problem && status.configured)}
+      <div class="issue" role="alert">
+        <Icon name="alert" size={16} />
+        <span>{refreshError ? 'Could not refresh gateway status. ' + refreshError : status?.problem}</span>
+        {#if view !== 'diagnostics'}
+          <button class="link" on:click={() => view = 'diagnostics'}>Troubleshoot <Icon name="arrow" size={14} /></button>
+        {/if}
+      </div>
     {/if}
   </section>
 
-  {#if status && !status.configured}
-    <section class="panel setup" aria-labelledby="gateway-setup">
-      <h2 id="gateway-setup">Set up ingress</h2>
-      <ol>
-        <li>From the Hostable checkout, generate the configuration for both services. Replace the example subnet with your guest network.
-          <pre>python3 scripts/secureweb.py init --directory ~/.config/hostable-secureweb --allow-target 10.20.30.0/24</pre>
-        </li>
-        <li>Load <code>gateway.env</code> for SecureWeb and <code>hostable.env</code> for Hostable. The latter sets <code>SECUREWEB_GATEWAY_URL</code> and <code>SECUREWEB_GATEWAY_TOKEN_FILE</code>.</li>
-        <li>Restart both services and refresh this page.</li>
-      </ol>
-      <details>
-        <summary>Try a local demo</summary>
-        <p class="muted">Run from the Hostable checkout with SecureWeb checked out alongside it.</p>
-        <pre>python3 scripts/secureweb.py demo --secureweb ../secureWeb</pre>
-      </details>
-    </section>
-  {:else if status?.configured}
-    <section class="panel routes" aria-labelledby="gateway-routes">
-      <header class="section-heading">
-        <h2 id="gateway-routes">Ingress routes</h2>
-        {#if canManage}
-          <button type="button" disabled={busy} on:click={() => openRouteEditor(null)}>Add route</button>
-        {/if}
-      </header>
-
-      {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
-      {#if notice}<p class="notice" role="status">{notice}</p>{/if}
-
-      {#if status.routes.length > 0}
-        {#if !canManage}
-          <p class="muted">Showing the last available routes. Refresh after the connection is restored to make changes.</p>
-        {/if}
-        <ul class="route-list">
-          {#each status.routes as route (route.domain)}
-            <li class="route">
-              <div>
-                <strong>{route.service_name}</strong>
-                {#if canManage}
-                  <a href={'https://' + route.domain} target="_blank" rel="noopener noreferrer">{route.domain}<span class="visually-hidden"> (opens in a new tab)</span></a>
-                {:else}
-                  <code>{route.domain}</code>
-                {/if}
-              </div>
-              <div>
-                <p><span class="muted">Upstream</span> <code>{upstream(route)}</code></p>
-                <p class="muted">VMID {route.vmid} · {route.mode.toUpperCase()} ingress</p>
-              </div>
-              {#if canManage}
-                <div class="route-actions">
-                  <button type="button" class="secondary" disabled={busy} aria-label={'Edit ' + route.domain} on:click={() => openRouteEditor(route)}>Edit</button>
-                  <button type="button" class="danger" disabled={busy} aria-label={'Remove ' + route.domain} on:click={() => removeRoute(route)}>{removingDomain === route.domain ? 'Removing…' : 'Remove'}</button>
-                </div>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {:else if canManage}
-        <p>No ingress routes yet.</p>
-        <p class="muted">Add a route here, or select the SecureWeb gateway in the Deploy Wizard.</p>
-      {:else}
-        <p class="muted">Live routes are unavailable.</p>
+  {#if status || refreshError}
+    <nav aria-label="SecureWeb" class="tabs">
+      {#if status?.configured}
+        <button aria-pressed={view === 'routes'} on:click={() => view = 'routes'}>Routes</button>
       {/if}
-    </section>
+      <button aria-pressed={view === 'diagnostics'} on:click={() => view = 'diagnostics'}>Diagnostics</button>
+      <button aria-pressed={view === 'setup'} on:click={() => view = 'setup'}>Setup</button>
+    </nav>
+    {#if view === 'routes' && status?.configured}
+      {#if actionError}<p class="issue" role="alert">{actionError}</p>{/if}
+      {#if notice}<p class="notice" role="status"><Icon name="check" size={16} /> {notice}</p>{/if}
+      {#if !canManage}
+        <p class="muted stale">
+          {routes.length ? 'Showing the last available routes.' : 'Live routes are unavailable.'}
+          Refresh after reconnecting to make changes.
+        </p>
+      {/if}
+      {#if routes.length}
+        <section class="panel inventory" aria-label="Ingress routes">
+          <div class="tools">
+            <label class="search">
+              <Icon name="search" size={16} />
+              <input type="search" aria-label="Search routes" placeholder="Search routes, guests or IPs" bind:value={query} />
+            </label>
+            <select aria-label="Filter by guest" bind:value={guest}>
+              <option value="">All guests</option>
+              {#each vmids as id}
+                <option value={String(id)}>{id}{guests.get(id)?.name ? ' · ' + guests.get(id)?.name : ''}</option>
+              {/each}
+            </select>
+            <select aria-label="Sort routes" bind:value={order}>
+              <option value="domain">By hostname</option>
+              <option value="service">By service</option>
+              <option value="guest">By guest ID</option>
+            </select>
+          </div>
+          <div class="route columns" aria-hidden="true">
+            <span>Public hostname</span><span>HTTP upstream</span><span>Guest</span>
+            {#if canManage}<span>Actions</span>{/if}
+          </div>
+          <ul>
+            {#each filtered as route (route.domain)}
+              {@const target = guests.get(route.vmid)}
+              <li class="route">
+                <div>
+                  {#if canManage}
+                    <a href={'https://' + route.domain} target="_blank" rel="noopener noreferrer" title="Open HTTPS service">
+                      {route.domain} <Icon name="external" size={13} />
+                    </a>
+                  {:else}
+                    {route.domain}
+                  {/if}
+                  <small>{route.service_name}</small>
+                </div>
+                <code>{upstream(route)}</code>
+                <div>
+                  {#if target}
+                    <a class="guest" href={'#lxc/' + route.vmid}>{target.type === 'lxc' ? 'CT' : 'VM'} {route.vmid}
+                      <Icon name="chevron" size={13} />
+                    </a>
+                    <small>{target.name}</small>
+                  {:else}
+                    VMID {route.vmid}
+                  {/if}
+                </div>
+                {#if canManage}
+                  <div class="actions">
+                    <button disabled={busy} aria-label={'Edit ' + route.domain} on:click={() => openDialog('edit', route)}>Edit</button>
+                    <button disabled={busy} aria-label={'Duplicate ' + route.domain} title="Duplicate with a new hostname" on:click={() => openDialog('duplicate', route)}>
+                      <Icon name="copy" size={15} />
+                    </button>
+                    <button class="remove" disabled={busy} aria-label={'Remove ' + route.domain} title="Remove route" on:click={() => openDialog('remove', route)}>
+                      <Icon name="trash" size={15} />
+                    </button>
+                  </div>
+                {/if}
+              </li>
+            {:else}
+              <li class="empty">
+                No matching routes.
+                <button class="link" on:click={resetFilters}>Clear filters</button>
+              </li>
+            {/each}
+          </ul>
+          <div class="result-count" aria-live="polite">{filtered.length} of {routes.length} {routes.length === 1 ? 'route' : 'routes'}</div>
+        </section>
+      {:else if canManage}
+        <section class="panel empty">
+          <Icon name="network" size={24} />
+          <h2>No ingress routes yet</h2>
+          <p class="muted">Add a route for an existing service or select SecureWeb when you <a href="#converter">deploy a container</a>.</p>
+        </section>
+      {/if}
+    {:else}
+      <GatewayHelp setup={view === 'setup'} />
+    {/if}
   {/if}
 
   <dialog
@@ -305,193 +396,181 @@
     aria-labelledby="route-editor-title"
     on:cancel={event => { if (saving) event.preventDefault(); }}
   >
-    <form on:submit|preventDefault={saveRoute}>
-      <h2 id="route-editor-title">{editing ? 'Edit ingress route' : 'Add ingress route'}</h2>
-      <p class="muted">Point a hostname at an HTTP service reachable by the gateway. Configure DNS and public HTTPS on its tunnel or reverse proxy.</p>
-      <fieldset class="fields editor-fields" disabled={saving}>
-        <label>
-          Public hostname
-          <input type="text" bind:value={domain} readonly={editing !== null} maxlength="253" autocomplete="off" spellcheck="false" placeholder="nextcloud.example.com" required />
-        </label>
-        <label>
-          Upstream IP address
-          <input type="text" bind:value={address} maxlength="45" autocomplete="off" spellcheck="false" placeholder="192.168.1.20" required />
-        </label>
-        <label>
-          Upstream port
-          <input type="number" bind:value={port} min="1" max="65535" step="1" required />
-        </label>
-        <label>
-          Container VMID
-          <input type="number" bind:value={vmid} min="100" max="999999999" step="1" required />
-        </label>
-        <label class="service-field">
-          Service name (optional)
-          <input type="text" bind:value={serviceName} maxlength="128" />
-        </label>
-      </fieldset>
-      {#if formError}<p class="error" role="alert">{formError}</p>{/if}
-      <footer class="dialog-actions">
+    <form on:submit|preventDefault={() => action === 'remove' ? removeRoute() : saveRoute()}>
+      {#if action === 'remove' && original}
+        <h2 id="route-editor-title">Remove this route?</h2>
+        <p>SecureWeb will stop forwarding <strong>{original.domain}</strong> to <code>{upstream(original)}</code>.
+          The guest and DNS record will stay in place.</p>
+      {:else}
+        <h2 id="route-editor-title">
+          {action === 'edit' ? 'Edit ingress route' : action === 'duplicate' ? 'Duplicate ingress route' : 'Add ingress route'}
+        </h2>
+        <p class="muted">{action === 'duplicate'
+          ? 'Give this service a new hostname. The original route will stay in place.'
+          : 'Use an HTTP service the gateway can reach. Configure public DNS and TLS at your edge.'}</p>
+        <fieldset disabled={saving}>
+          <label class="wide">
+            Public hostname
+            <input type="text" bind:value={domain} readonly={action === 'edit'} maxlength="253" autocomplete="off" spellcheck="false" placeholder="nextcloud.example.com" required />
+          </label>
+          <label>
+            Service name (optional)
+            <input type="text" bind:value={serviceName} maxlength="128" placeholder={domain.split('.')[0] || 'Service'} />
+          </label>
+          <label>
+            Guest VMID
+            <input type="number" list="secureweb-guests" bind:value={vmid} min="100" max="999999999" step="1" required />
+            <datalist id="secureweb-guests">
+              {#each $stats?.guests ?? [] as item}
+                {#if !item.template}<option value={item.vmid} label={item.name}></option>{/if}
+              {/each}
+            </datalist>
+          </label>
+          <label>
+            Upstream IP address
+            <input type="text" bind:value={address} maxlength="45" autocomplete="off" spellcheck="false" placeholder="192.168.1.20" required />
+          </label>
+          <label>
+            HTTP port
+            <input type="number" bind:value={port} min="1" max="65535" step="1" required />
+          </label>
+        </fieldset>
+        {#if selectedGuest}
+          <p class="target" class:attention={selectedGuest.status !== 'running'}>
+            <Icon name="server" size={16} /> {selectedGuest.name} · {selectedGuest.status}
+          </p>
+        {/if}
+        {#if action === 'edit' && original && (original.target_ip !== address.trim() || original.target_port !== port || original.vmid !== vmid)}
+          <p class="attention">Saving redirects traffic from {upstream(original)} on guest {original.vmid} to the new target.</p>
+        {/if}
+      {/if}
+      {#if formError}<p class="issue" role="alert">{formError}</p>{/if}
+      <footer class="actions">
         <button type="button" class="secondary" disabled={saving} on:click={() => dialog.close()}>Cancel</button>
-        <button type="submit" disabled={saving || !canManage}>{saving ? 'Saving…' : editing ? 'Save changes' : 'Register route'}</button>
+        {#if action === 'remove'}
+          <button type="submit" class="remove" disabled={saving || !canManage}>{saving ? 'Removing…' : 'Remove route'}</button>
+        {:else}
+          <button type="submit" class="primary" disabled={saving || !canManage}>
+            {saving ? 'Saving…' : action === 'edit' ? 'Save changes' : 'Register route'}
+          </button>
+        {/if}
       </footer>
     </form>
   </dialog>
 </div>
 
 <style>
-  .section-heading {
+  .gateway { container-type: inline-size; overflow-wrap: anywhere; }
+  .page-head p { margin-top: 4px; }
+  .actions, .target, .issue, .notice, .tabs, .tools, dd {
     display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    flex-wrap: wrap;
-    gap: .75rem;
+    align-items: center;
+    gap: 8px;
   }
-
-  .section-heading p, .routes > p, .setup details, .connection > p {
-    margin-block: .5rem;
+  .actions, .issue { flex-wrap: wrap; }
+  .overview { padding: 0; overflow: hidden; }
+  dl { display: flex; flex-wrap: wrap; gap: 18px 32px; padding: 18px 20px; margin: 0; }
+  dl > div { min-width: 0; }
+  dl > div:last-child { margin-left: auto; }
+  dt, small, .columns, .result-count { font-size: 12px; color: var(--muted); font-weight: 450; }
+  dd { margin: 5px 0 0; font-weight: 550; font-variant-numeric: tabular-nums; }
+  code { font-size: 13px; }
+  .connected, .notice, .target, a, button.link { color: var(--accent); }
+  .attention, .issue { color: var(--warn); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .issue, .notice, .stale { margin: 0 0 16px; }
+  .issue { padding: 12px 16px; background: color-mix(in srgb, var(--warn) 7%, transparent); border-radius: 7px; }
+  .issue span { flex: 1 1 190px; }
+  .overview .issue { margin: 0; border-top: 1px solid var(--line); border-radius: 0; }
+  .tabs { border-bottom: 1px solid var(--line); gap: 22px; margin: 10px 0 20px; }
+  .tabs button, button.link {
+    padding: 0;
+    background: none;
+    border: 0;
+    border-radius: 0;
+    min-height: 0;
   }
-
-  .gateway h2 {
-    font-size: 1.2rem;
-    font-weight: 600;
+  .tabs button {
+    color: var(--muted);
+    border-bottom: 2px solid transparent;
+    padding: 12px 1px;
+    margin-bottom: -1px;
   }
-
-  .gateway code {
-    overflow-wrap: anywhere;
-  }
-
-  dl {
-    display: flex;
-    flex-wrap: wrap;
-    gap: .75rem 2rem;
-    margin-block: .75rem;
-  }
-
-  dl div {
-    min-width: 0;
-  }
-
-  dt {
-    color: var(--text-secondary);
-    font-size: .875rem;
-  }
-
-  dd {
-    margin-top: .15rem;
-    font-weight: 500;
-  }
-
-  .online, .notice {
-    color: #86efac;
-  }
-
-  .attention {
-    color: #fde68a;
-  }
-
-  .setup ol {
-    margin: .75rem 0 .75rem 1.25rem;
-  }
-
-  .setup li + li {
-    margin-top: .45rem;
-  }
-
-  summary {
-    cursor: pointer;
-  }
-
-  details p, pre {
-    margin-top: .45rem;
-  }
-
-  .route-list {
-    list-style: none;
-    margin-top: .5rem;
-  }
-
+  .tabs button:hover, button.link:hover { color: var(--text); }
+  .tabs [aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+  .inventory { padding: 0; overflow: hidden; }
+  .tools { padding: 14px 16px; }
+  .search { display: flex; align-items: center; position: relative; min-width: 0; flex: 1; }
+  .search :global(svg) { position: absolute; left: 11px; pointer-events: none; color: var(--muted); }
+  .search input { width: 100%; padding-left: 34px; }
+  .tools select { width: auto; max-width: 25%; }
+  ul { margin: 0; padding: 0; list-style: none; }
   .route {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1.25fr) minmax(0, 1fr) 132px;
+    gap: 12px;
     align-items: center;
-    gap: .75rem;
-    padding-block: .85rem;
-    border-top: 1px solid var(--surface-border);
+    padding: 13px 18px;
+    border-top: 1px solid var(--line);
   }
-
-  .route a, .route > div:first-child code {
-    display: block;
-    overflow-wrap: anywhere;
+  .columns { padding-block: 9px; background: var(--raised); }
+  .columns span:nth-child(4) { text-align: right; }
+  li.route:hover { background: color-mix(in srgb, var(--raised) 65%, transparent); }
+  li small { display: block; margin-top: 3px; }
+  a { text-decoration: none; }
+  a.guest { color: var(--text); }
+  a:hover { text-decoration: underline; }
+  li .actions { justify-content: end; gap: 6px; }
+  li button { min-height: 32px; min-width: 32px; padding: 6px 8px; }
+  .remove { color: var(--danger); }
+  button.remove:hover, footer button.remove {
+    border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
   }
-
-  .route a {
-    color: var(--primary-color);
-  }
-
-  .route p + p {
-    margin-top: .2rem;
-  }
-
-  .route-actions, .dialog-actions {
-    display: flex;
-    flex-wrap: wrap;
-  }
-
+  .result-count { border-top: 1px solid var(--line); padding: 10px 18px; }
+  .empty { padding: 36px 16px; display: grid; justify-items: center; gap: 8px; text-align: center; }
   dialog {
-    width: min(34rem, calc(100% - 2rem));
-    max-height: calc(100% - 2rem);
+    width: min(490px, calc(100% - 28px));
+    max-height: calc(100% - 28px);
     margin: auto;
-    padding: 1.25rem;
-    border: 1px solid var(--surface-border);
+    padding: 22px;
+    border: 1px solid var(--line);
     border-radius: 12px;
-    background: var(--bg-color);
-    color: var(--text-primary);
+    background: var(--panel);
+    color: var(--text);
+    overflow-y: auto;
   }
-
-  dialog::backdrop {
-    background: rgba(2, 6, 23, .78);
-  }
-
-  dialog p {
-    margin-top: .5rem;
-  }
-
-  .gateway .editor-fields {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  dialog::backdrop { background: rgb(0 0 0 / .66); }
+  dialog p { margin: 8px 0 0; }
+  dialog .issue { margin: 14px 0 0; }
+  fieldset {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
     min-width: 0;
-    margin-block: 1rem;
-    border: 0;
+    gap: 14px;
+    padding: 0;
+    margin: 18px 0 0;
+    border: none;
   }
-
-  dialog input:read-only {
-    color: var(--text-secondary);
+  fieldset label { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+  fieldset input:read-only { color: var(--muted); }
+  .wide { grid-column: 1 / -1; }
+  footer { margin-top: 22px; justify-content: end; }
+  @container (max-width: 670px) {
+    dl { padding: 16px; gap: 16px; }
+    dl > div { flex: 1 1 40%; }
+    .tools { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .search { grid-column: 1/-1; }
+    .tools select { max-width: 100%; }
+    .columns { display: none; }
+    li.route { grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
+    li.route code { grid-row: 2; grid-column: 1/-1; }
+    li .actions { grid-column: 1/-1; justify-content: start; margin-top: 4px; }
+    li .actions button { min-width: 40px; min-height: 38px; }
   }
-
-  .service-field {
-    grid-column: 1 / -1;
-  }
-
-  .dialog-actions {
-    margin-top: .75rem;
-    justify-content: flex-end;
-  }
-
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
-    overflow: hidden;
-  }
-
-  @media (max-width: 720px) {
-    .route, .gateway .editor-fields {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .gateway .panel {
-      padding: 1rem;
-    }
+  @media (max-width: 520px) {
+    dialog { padding: 18px; }
+    fieldset { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    .tabs { gap: 14px; }
   }
 </style>

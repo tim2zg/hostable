@@ -88,7 +88,7 @@ try{
   await page.reload()
   await see('Installation is disabled')
   assert.equal(await button('Review installation').count(),0)
-  await button('📊 Dashboard').click()
+  await page.getByRole('navigation',{name:'Main'}).getByRole('link',{name:'Overview',exact:true}).click()
   await see('1/2 gateways online')
   await page.getByRole('link',{name:'OPNsense ↗',exact:true}).click()
   await see('1 of 2 online')

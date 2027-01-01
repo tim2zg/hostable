@@ -1009,18 +1009,32 @@ pub async fn restore(
     if backup.status != "ready" {
         return Err(bad("Backup integrity check failed; no target was created"));
     }
-    let instance: Instance = load(&state, "database", &request.target_instance_id).await?;
+    // Keep arbitrary target IDs out of the process-wide lock table.
+    let target: Instance = load(&state, "database", &request.target_instance_id).await?;
+    // Serialize retention on the source and changes to the target. Stable order
+    // prevents deadlock for simultaneous restores in opposite directions.
+    let mut ids = vec![&backup.instance_id, &target.id];
+    ids.sort_unstable();
+    ids.dedup();
+    let mut permits = Vec::with_capacity(ids.len());
+    for id in ids {
+        permits.push(lock(id).await?);
+    }
+    // A queued retirement or configuration change may have finished while waiting.
+    let instance: Instance = load(&state, "database", &target.id).await?;
     require_ready(&instance)?;
+    // Reject corrupted archives before accepting a job or creating a database.
+    let archive = crate::recovery::materialize(&backup).await.map_err(bad)?;
     let task = state
         .ansible
         .create("restore", &request.target_instance_id)
         .await?;
     let copy = task.clone();
-    let backup = backup.clone();
     tokio::spawn(async move {
+        let _permits = permits;
+        // Move the complete archive, including its temporary decryption guard.
+        let materialized = archive;
         let result: Result<String, String> = async {
-            let _lock = lock(&instance.id).await?;
-            let materialized = crate::recovery::materialize(&backup).await?;
             state
                 .ansible
                 .event(
@@ -1844,7 +1858,12 @@ mod postgres_acceptance {
             .into_iter()
             .find(|j| j.kind == "restore")
             .unwrap();
-        assert_eq!(job.status, "succeeded", "{:?}", job.events);
+        assert_eq!(
+            job.status,
+            "succeeded",
+            "{:?}",
+            state.ansible.get(&job.id).await.unwrap().events
+        );
         let restored: ApplicationDatabase = db
             .list_records("app_database")
             .await
@@ -1895,6 +1914,7 @@ mod postgres_acceptance {
         .await
         .unwrap_err();
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("integrity check failed"));
         let exists: (bool,) = sqlx::query_as(
             "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname='must_not_exist')",
         )

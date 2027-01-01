@@ -2,6 +2,8 @@
   import {onMount} from 'svelte';
   import {apiGet,apiPost} from './api';
 
+  import Icon from './Icon.svelte';
+
   type Package={name:string,old:string,new:string,reason:string};
   type Result={configured:boolean,origin:string,allow_updates:boolean,phase:string,checked_at:number,
     review:string|null,details:{state:string,version:string,target:string,reboot:boolean|null,
@@ -15,7 +17,6 @@
   };
   const labels:Record<string,string>={none:'No updates reported',update:'Updates available',upgrade:'Major upgrade available',unchecked:'Check for updates to get a current result'};
   let state:Result|undefined, busy=false, error='', review='', typed='', submitted=false;
-  let panel:HTMLElement;
   $: details=state?.details;
   $: tracking=['starting','running','reboot'].includes(state?.phase||'') || submitted;
   function clearReview(){review='';typed='';}
@@ -34,21 +35,23 @@
     finally{clearReview();busy=false;}
   }
   onMount(()=>{
-    const jump=()=>{if(location.hash==='#settings/opnsense')panel.scrollIntoView({block:'start'});};
-    jump();
-    void request().then(jump);
-    window.addEventListener('hashchange',jump);
+    void request();
     const timer=setInterval(()=>{if(tracking && !document.hidden)void request();},5000);
-    return ()=>{clearInterval(timer);window.removeEventListener('hashchange',jump);};
+    return ()=>clearInterval(timer);
   });
 </script>
 
-<div class="panel firmware" bind:this={panel}>
-  <div class="heading"><h2>OPNsense firmware</h2><a href="#opnsense">Dashboard →</a></div>
+<section class="panel firmware" aria-label="OPNsense firmware">
+  <div class="heading">
+    <Icon name="shield" size={19} />
+    <h2>OPNsense firmware</h2>
+    <a href="#opnsense">Dashboard <Icon name="arrow" size={14} /></a>
+  </div>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if state?.configured===false}
-    <p class="muted">Connect a firewall from the OPNsense dashboard to check for firmware updates.</p>
-  {:else if state}
+    <p class="muted">Connect a firewall to see its installed version, available packages and reboot requirements.</p>
+    <a class="setup" href="#opnsense">Set up OPNsense <Icon name="arrow" size={14} /></a>
+  {:else if state?.configured}
     <a href={state.origin+'ui/core/firmware'} target="_blank" rel="noreferrer">{state.origin} ↗</a>
     {#if state.phase!=='idle'}<p role="status">{phases[state.phase]}</p>{/if}
     {#if submitted}<p class="warn">Waiting for firewall status. Do not submit a second update.</p>{/if}
@@ -85,23 +88,39 @@
         <button type="button" class="secondary" disabled={busy} on:click={clearReview}>Cancel</button>
       </form>
     {:else}
-      <button disabled={busy||tracking} on:click={()=>request('check')}>Check OPNsense for updates</button>
-      {#if state.review && !error && !tracking}
-        <button class="secondary" disabled={busy} on:click={()=>review=state?.review||''}>Review installation</button>
+      <button class="secondary" disabled={busy||tracking} on:click={()=>request('check')}>Check OPNsense for updates</button>
+      {#if state.allow_updates && state.review && details?.state === 'update' && !error && !tracking}
+        <button class="primary" disabled={busy} on:click={()=>review=state?.review||''}>Review installation</button>
       {/if}
     {/if}
-    <p class="muted">Hostable automatic updates never install firewall firmware.</p>
+    <p class="muted">Firewall updates always require manual approval.</p>
   {/if}
   {#if busy}<p role="status">Contacting OPNsense…</p>{/if}
   {#if error&&!busy}<button class="secondary" on:click={()=>request()}>Refresh firmware status</button>{/if}
-</div>
+</section>
 
 <style>
-  .firmware{overflow-wrap:anywhere;scroll-margin-top:1.5rem}
-  .heading{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;margin-bottom:.8rem}
-  h2{margin:0}.warn{color:#fbbf24}
-  a,summary{color:#7dd3fc;text-underline-offset:.2em;cursor:pointer}
-  .scroll{max-height:16rem}
-  form{padding:1rem;border:1px solid #92400e;border-radius:.6rem}
-  form p{margin-top:0}label{margin-bottom:.7rem}
+  .firmware { margin: 0; padding: 20px 22px; min-width: 0; overflow-wrap: anywhere; }
+  .heading, a { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .heading { margin-bottom: 16px; }
+  h2 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -.02em; }
+  .heading a { margin-left: auto; }
+  a, summary { font-size: 13px; color: var(--accent); cursor: pointer; }
+  a { width: fit-content; gap: 6px; }
+  .setup { margin-top: 14px; }
+  p { font-size: 13px; line-height: 1.55; margin: 10px 0; }
+  p:last-child { margin-bottom: 0; }
+  strong { color: var(--text); font-size: 14px; }
+  .warn { color: var(--warn); }
+  .error { color: var(--danger); }
+  .scroll { overflow: auto; max-height: 16rem; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td, th { text-align: left; padding: 10px; border-bottom: 1px solid var(--line); }
+  th, small { color: var(--muted); }
+  form { padding: 16px; border: 1px solid var(--warn); border-radius: 8px; margin-top: 14px; }
+  form p { margin-top: 0; }
+  label { display: grid; gap: 8px; margin-bottom: 10px; }
+  input { max-width: 100%; min-width: 0; }
+  button { margin: 4px 6px 4px 0; }
+  @media(max-width: 600px) { .firmware { padding: 17px; } }
 </style>

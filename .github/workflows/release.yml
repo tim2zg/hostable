@@ -54,6 +54,30 @@ jobs:
           docker rm hostable-extract
           sha256sum hostable-linux-amd64 > hostable-linux-amd64.sha256
 
+      - name: Smoke test the release image on Alpine
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh -e GITHUB_SHA -e BUILD_VERSION hostable-builder -ec '
+            export HOSTABLE_DATA_DIR=/tmp/smoke HOSTABLE_BIND=127.0.0.1 PORT=3000 PROXMOX_NODE=fixture HOSTABLE_PVE_READ_ONLY=true
+            export DATABASE_URL="sqlite:///tmp/smoke/hostable.db?mode=rwc"
+            mkdir -m 700 "$HOSTABLE_DATA_DIR"
+            cd "$HOSTABLE_DATA_DIR"
+            hostable start >smoke.log 2>&1 &
+            pid=$!
+            for i in $(seq 1 20); do
+              if wget -qO health http://127.0.0.1:3000/api/health; then break; fi
+              sleep 1
+            done
+            grep -Fq "$GITHUB_SHA" health
+            grep -Fq "$BUILD_VERSION" health
+            test -s admin-token
+            wget -qO- --header="Authorization: Bearer $(cat admin-token)" http://127.0.0.1:3000/api/verify | grep -q "\"readOnly\":true"
+            wget -qO- http://127.0.0.1:3000/ | grep -q Hostable
+            kill "$pid"
+          '
+
       - name: Attest manager binary
         id: provenance
         uses: actions/attest-build-provenance@v3

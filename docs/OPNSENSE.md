@@ -20,7 +20,7 @@ The helper writes `opnsense.json` with mode 0600 in `HOSTABLE_DATA_DIR`. The fil
 ## Monitor and update
 
 - **OPNsense** in the sidebar displays system uptime, load averages, memory use, firmware and monitored gateways. A summary also appears on **Dashboard**. If the appliance denies a diagnostic request, the other available readings still appear.
-- **Settings → Portal updates → OPNsense firmware** shows the last reported firmware status. **Check OPNsense for updates** starts a fresh firmware probe. The separate automatic update policy applies only to Hostable.
+- **Updates → OPNsense** shows the last reported firmware status. **Check OPNsense for updates** starts a fresh firmware probe. The separate automatic update policy applies only to Hostable.
 - Firmware installation starts disabled. Add `--enable-updates` when configuring the connection to permit authenticated Hostable administrators to request standard updates. This flag controls Hostable. The API account's own privileges still govern direct access to OPNsense.
 - Review the packages and reboot indication. Back up the firewall configuration and arrange independent console access. During your maintenance window, choose **Review installation**, type `UPDATE` and choose **Install firmware**. A network outage can interrupt this page. Hostable submits the update once and polls the remote operation. Verify the result on OPNsense and run a new check after it reconnects.
 - A review is valid for ten minutes, is replaced by a new check, and is lost on manager restart. Package or reboot changes invalidate it. A major upgrade must be handled in the native firmware UI. If status is uncertain after an interruption, inspect OPNsense before requesting another install.

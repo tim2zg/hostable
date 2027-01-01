@@ -37,6 +37,7 @@ mod recovery;
 mod routes;
 mod runtime;
 pub mod secureweb;
+mod stats;
 mod updates;
 mod workloads;
 
@@ -740,8 +741,17 @@ async fn static_handler(uri: axum::http::Uri) -> axum::response::Response {
     }
 }
 
-async fn verify_token(_auth: RequireAuth) -> Json<Value> {
-    Json(json!({"status": "ok"}))
+// This setting describes the configured token to the UI. Proxmox enforces its ACLs.
+fn pve_read_only() -> bool {
+    env::var("HOSTABLE_PVE_READ_ONLY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+async fn verify_token(_auth: RequireAuth, State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "readOnly": pve_read_only(),
+        "defaultNode": state.default_node
+    }))
 }
 
 async fn health_check() -> Json<Value> {
@@ -776,50 +786,17 @@ pub async fn rrddata_node_handler(
 pub async fn get_stats(
     _auth: RequireAuth,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Value>, (StatusCode, String)> {
+) -> Result<Json<stats::Overview>, (StatusCode, String)> {
     let resources = state.proxmox.get_cluster_resources().await.map_err(|e| {
         tracing::error!("Failed to fetch cluster resources: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, e)
+        (
+            StatusCode::BAD_GATEWAY,
+            "Could not read Proxmox cluster resources".to_string(),
+        )
     })?;
-
-    let mut total_cpu = 0.0;
-    let mut total_mem_used = 0.0;
-    let mut total_mem_max = 0.0;
-    let mut total_disk_used = 0.0;
-    let mut total_disk_max = 0.0;
-    let mut active_lxcs = 0;
-    let mut node_count = 0.0;
-
-    if let Some(data) = resources["data"].as_array() {
-        for item in data {
-            if item["type"] == "node" {
-                total_cpu += item["cpu"].as_f64().unwrap_or(0.0);
-                total_mem_used += item["mem"].as_f64().unwrap_or(0.0);
-                total_mem_max += item["maxmem"].as_f64().unwrap_or(1.0);
-                total_disk_used += item["disk"].as_f64().unwrap_or(0.0);
-                total_disk_max += item["maxdisk"].as_f64().unwrap_or(1.0);
-                node_count += 1.0;
-            } else if item["type"] == "lxc" || item["type"] == "qemu" {
-                if item["status"] == "running" {
-                    active_lxcs += 1;
-                }
-            }
-        }
-    }
-
-    if node_count == 0.0 {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "No nodes found in cluster".to_string(),
-        ));
-    }
-
-    Ok(Json(json!({
-        "cpu": ((total_cpu / node_count) * 100.0).round() as u64,
-        "ram": ((total_mem_used / total_mem_max) * 100.0).round() as u64,
-        "disk": ((total_disk_used / total_disk_max) * 100.0).round() as u64,
-        "activeLxcs": active_lxcs
-    })))
+    stats::overview(&resources, &state.default_node, pve_read_only())
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
 pub struct RequireAuth;

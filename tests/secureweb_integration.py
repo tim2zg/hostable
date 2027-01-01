@@ -107,8 +107,11 @@ class GatewayIntegration(unittest.TestCase):
         forbidden = {**route, "target_ip": "192.0.2.1"}
         self.assertEqual(manager.request("/secureweb/routes", "POST", forbidden)[0], 403)
         self.assertEqual(manager.request("/secureweb/routes")[1], [])
-        status, result = manager.request("/secureweb/routes", "POST", route)
+        create = {"X-Hostable-Create-Only": "true"}
+        status, result = manager.request("/secureweb/routes", "POST", route, extra_headers=create)
         self.assertEqual(status, 200, result)
+        replacement = {**route, "target_port": 8001}
+        self.assertEqual(manager.request("/secureweb/routes", "POST", replacement, extra_headers=create)[0], 409)
         path = "/nested/a%20b?name=two%20words&part=2"
 
         def check_forwarding():

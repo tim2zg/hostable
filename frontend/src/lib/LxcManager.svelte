@@ -1,677 +1,375 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
-  import { apiGet, apiPost, apiDelete, websocketUrl } from './api';
+  import { onMount, tick } from 'svelte';
+  import { apiPost } from './api';
+  import { stats, readOnly, refreshing, refreshStats, statsError, type Guest } from './access';
   import { toasts } from './toast';
-  import { Terminal } from 'xterm';
-  import { FitAddon } from 'xterm-addon-fit';
-  import 'xterm/css/xterm.css';
+  import Icon from './Icon.svelte';
+  import GuestHistory from './GuestHistory.svelte';
+  import GuestSnapshots from './GuestSnapshots.svelte';
+  import GuestConsole from './GuestConsole.svelte';
 
-  type Lxc = { id: number, name: string, status: string, mem: string, cpu: string, tags: string, type: string };
-  let allContainers: Lxc[] = [];
-  let containers: Lxc[] = [];
-  let isFetching = false;
-  let showHostableOnly = true;
-  let searchQuery = '';
+  type Action = 'start' | 'stop' | 'restart';
+  type Tab = 'resources' | 'snapshots' | 'console';
+  const filters = ['All', 'Running', 'Stopped'] as const;
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const selectedId = () => Number(/^#lxc\/(\d+)$/.exec(location.hash)?.[1]) || null;
+  const tags = (g: Guest) => g.tags?.split(/[,; ]+/).filter(Boolean) ?? [];
+  const label = (g: Guest) => g.type === 'qemu' ? 'VM' : 'LXC';
+  const status = (g: Guest) => g.template ? 'template' : g.status;
+  const ratio = (used: number | null, total: number | null) => used != null && total && total > 0 ? used / total : null;
+  const percent = (value: number | null) => value == null ? '—' : (value * 100).toFixed(1).replace(/\.0$/, '') + '%';
+  const width = (value: number | null) => Math.min(100, Math.max(0, (value ?? 0) * 100)) + '%';
+  function bytes(value: number | null) {
+    if (value == null) return '—';
+    if (!value) return '0 B';
+    const i = Math.max(0, Math.min(Math.floor(Math.log2(value) / 10), 4));
+    const n = value / (1024 ** i);
+    return n.toFixed(i && n < 100 ? 1 : 0).replace(/\.0$/, '') + ' ' + ['B','KiB','MiB','GiB','TiB'][i];
+  }
+  function elapsed(seconds: number | null) {
+    if (seconds == null) return '—';
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    return hours >= 24 ? Math.floor(hours / 24) + 'd ' + hours % 24 + 'h'
+      : hours ? hours + 'h ' + minutes + 'm' : minutes ? minutes + 'm' : seconds + 's';
+  }
 
-  // Terminal Console State
-  let activeConsoleId: number | null = null;
-  let ws: WebSocket | null = null;
-  let terminalRef: HTMLElement;
-  let xterm: Terminal | null = null;
-  let fitAddon: FitAddon | null = null;
+  let vmid = selectedId();
+  let tab: Tab = 'resources';
+  let query = '';
+  let kind = 'all';
+  let state: typeof filters[number] = 'All';
+  let sort = 'id';
+  let busy = '';
+  let mutating = false;
+  let heading: HTMLHeadingElement;
+  function score(g: Guest, by: string) {
+    if (status(g) !== 'running') return -1;
+    if (by === 'memory') return ratio(g.mem, g.maxmem) ?? -1;
+    if (by === 'disk') return ratio(g.disk, g.maxdisk) ?? -1;
+    return g.cpu ?? -1;
+  }
 
-  // Metrics State
-  import Chart from 'chart.js/auto';
-  let activeMetricsId: number | null = null;
-  let metricsChartCanvas: HTMLCanvasElement;
-  let metricsChartInstance: any = null;
-  let metricsError = '';
+  $: all = $stats?.guests ?? [];
+  $: guest = all.find(g => g.vmid === vmid);
+  $: controlAvailable = !$readOnly && !$statsError && !busy && !mutating;
+  $: canConsole = guest && guest.type === 'lxc' && status(guest) === 'running' && !$readOnly && !$statsError;
+  $: if (tab === 'console' && !canConsole) tab = 'resources';
+  $: terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  $: scope = all.filter(g => {
+    if (kind === 'hostable' ? !tags(g).includes('hostable') : kind !== 'all' && kind !== g.type) return false;
+    if (!terms.length) return true;
+    const text = [g.name, '#' + g.vmid, g.node, g.tags, label(g), status(g)].join(' ').toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
+  $: guests = scope
+    .filter(g => state === 'All' || status(g) === state.toLowerCase())
+    .sort((a, b) => sort === 'name' ? collator.compare(a.name, b.name)
+      : sort === 'id' ? a.vmid - b.vmid : score(b, sort) - score(a, sort) || a.vmid - b.vmid);
 
-  // Snapshot State
-  let showSnapshotModal = false;
-  let activeSnapshotVmid: number | null = null;
-  let snapshots: any[] = [];
-  let isFetchingSnapshots = false;
-  let newSnapshotName = '';
-  let newSnapshotDesc = '';
-  let isCreatingSnapshot = false;
+  function reset() {
+    query = '';
+    kind = 'all';
+    state = 'All';
+  }
 
-  async function fetchContainers() {
-    isFetching = true;
+  async function power(target: Guest, action: Action) {
+    if (!controlAvailable || target.type !== 'lxc' || target.template || target.vmid !== vmid) return;
+    const identity = target.name + ' (LXC ' + target.vmid + ')';
+    if (action !== 'start') {
+      const verb = action === 'stop' ? 'Force stop' : 'Restart';
+      if (!confirm(verb + ' ' + identity + '? Proxmox will halt the container immediately. Unsaved changes may be lost.')) return;
+    }
+    mutating = true;
     try {
-      allContainers = await apiGet('/lxcs');
-      applyFilter();
-    } catch (err) {
-      console.error("Failed to fetch LXCs", err);
-      allContainers = [];
-      containers = [];
+      await apiPost('/lxcs/' + target.vmid + '/' + action, {});
+      toasts.add(identity + ' ' + { start: 'started', restart: 'restarted', stop: 'stopped' }[action], 'success');
+    } catch (e) {
+      toasts.add(e instanceof Error ? e.message : 'Power operation failed.', 'error', 6000);
     } finally {
-      isFetching = false;
-    }
-  }
-
-  function applyFilter() {
-    let filtered = allContainers;
-    if (showHostableOnly) {
-      filtered = filtered.filter(ct => ct.tags && ct.tags.includes('hostable'));
-    }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      filtered = filtered.filter(ct => ct.name.toLowerCase().includes(q) || ct.id.toString().includes(q));
-    }
-    containers = filtered;
-  }
-
-  function toggleFilter() {
-    showHostableOnly = !showHostableOnly;
-    applyFilter();
-  }
-
-  async function startContainer(id: number) {
-    try {
-      await apiPost(`/lxcs/${id}/start`, {});
-      toasts.add(`Started instance #${id}`, 'success');
-      await fetchContainers();
-    } catch(e: any) { 
-      toasts.add(`Failed to start #${id}: ${e.message}`, 'error', 5000); 
-    }
-  }
-
-  async function stopContainer(id: number) {
-    if (!confirm(`Are you sure you want to stop container #${id}?`)) return;
-    try {
-      await apiPost(`/lxcs/${id}/stop`, {});
-      toasts.add(`Stopped instance #${id}`, 'success');
-      await fetchContainers();
-    } catch(e: any) { 
-      toasts.add(`Failed to stop #${id}: ${e.message}`, 'error', 5000); 
-    }
-  }
-
-  async function restartContainer(id: number) {
-    try {
-      await apiPost(`/lxcs/${id}/restart`, {});
-      toasts.add(`Restarted instance #${id}`, 'success');
-      await fetchContainers();
-    } catch(e: any) { 
-      toasts.add(`Failed to restart #${id}: ${e.message}`, 'error', 5000); 
-    }
-  }
-
-  function openConsole(id: number) {
-    activeConsoleId = id;
-    
-    // Give Svelte time to render the modal before mounting xterm
-    setTimeout(() => {
-      if (terminalRef) {
-        xterm = new Terminal({
-          cursorBlink: true,
-          theme: {
-            background: '#020617',
-            foreground: '#e2e8f0',
-            cursor: '#38bdf8'
-          },
-          fontFamily: 'monospace',
-          fontSize: 14
-        });
-        
-        fitAddon = new FitAddon();
-        xterm.loadAddon(fitAddon);
-        xterm.open(terminalRef);
-        fitAddon.fit();
-
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(websocketUrl('logs/' + id));
-        
-        ws.onmessage = (event) => {
-          if (xterm) {
-            xterm.write(event.data);
-          }
-        };
-
-        ws.onclose = () => {
-          if (xterm) xterm.write('\r\n\x1b[31m[Connection Closed]\x1b[0m\r\n');
-        };
-
-        // Send keystrokes directly to WebSocket
-        xterm.onData(data => {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(data);
-          }
-        });
-
-        // Handle window resize
-        window.addEventListener('resize', handleResize);
-      }
-    }, 100);
-  }
-
-  function handleResize() {
-    if (fitAddon) {
-      fitAddon.fit();
-    }
-  }
-
-  // Snapshot Logic
-  async function openSnapshots(id: number) {
-    activeSnapshotVmid = id;
-    showSnapshotModal = true;
-    await fetchSnapshots(id);
-  }
-
-  function closeSnapshots() {
-    showSnapshotModal = false;
-    activeSnapshotVmid = null;
-    snapshots = [];
-    newSnapshotName = '';
-    newSnapshotDesc = '';
-  }
-
-  async function fetchSnapshots(id: number) {
-    isFetchingSnapshots = true;
-    try {
-      const res = await apiGet(`/lxcs/${id}/snapshots`);
-      const allSnaps = res.data || [];
-      // Proxmox returns an array where 'current' is the running state, not a real snapshot
-      snapshots = allSnaps.filter((s: any) => s.name !== 'current');
-    } catch(e: any) {
-      toasts.add(`Failed to load snapshots: ${e.message}`, 'error');
-    } finally {
-      isFetchingSnapshots = false;
-    }
-  }
-
-  async function createSnapshot() {
-    if (!newSnapshotName || !activeSnapshotVmid) return;
-    isCreatingSnapshot = true;
-    try {
-      await apiPost(`/lxcs/${activeSnapshotVmid}/snapshots`, {
-        snapname: newSnapshotName,
-        description: newSnapshotDesc
-      });
-      toasts.add('Snapshot created successfully', 'success');
-      newSnapshotName = '';
-      newSnapshotDesc = '';
-      await fetchSnapshots(activeSnapshotVmid);
-    } catch(e: any) {
-      toasts.add(`Failed to create snapshot: ${e.message}`, 'error');
-    } finally {
-      isCreatingSnapshot = false;
-    }
-  }
-
-  async function rollbackSnapshot(snapname: string) {
-    if (!activeSnapshotVmid) return;
-    if (!confirm(`Are you sure you want to rollback to ${snapname}? All changes since this snapshot will be lost!`)) return;
-    
-    try {
-      await apiPost(`/lxcs/${activeSnapshotVmid}/snapshots/${snapname}/rollback`, {});
-      toasts.add(`Rolled back to ${snapname}`, 'success');
-      closeSnapshots();
-      await fetchContainers(); // Refresh statuses
-    } catch(e: any) {
-      toasts.add(`Failed to rollback: ${e.message}`, 'error');
-    }
-  }
-
-  async function deleteSnapshot(snapname: string) {
-    if (!activeSnapshotVmid) return;
-    if (!confirm(`Are you sure you want to delete snapshot ${snapname}?`)) return;
-    
-    try {
-      await apiDelete(`/lxcs/${activeSnapshotVmid}/snapshots/${snapname}`);
-      toasts.add(`Deleted snapshot ${snapname}`, 'success');
-      await fetchSnapshots(activeSnapshotVmid);
-    } catch(e: any) {
-      toasts.add(`Failed to delete snapshot: ${e.message}`, 'error');
-    }
-  }
-
-  function closeConsole() {
-    if (ws) {
-      ws.close();
-      ws = null;
-    }
-    if (xterm) {
-      xterm.dispose();
-      xterm = null;
-    }
-    window.removeEventListener('resize', handleResize);
-    activeConsoleId = null;
-  }
-
-  async function showMetrics(id: number) {
-    activeMetricsId = id;
-    metricsError = '';
-    try {
-      const res = await apiGet(`/lxcs/${id}/rrddata`);
-      setTimeout(() => {
-        if (!metricsChartCanvas) return;
-        
-        if (metricsChartInstance) metricsChartInstance.destroy();
-
-        if (res.message && res.message.includes('Permission check failed')) {
-            metricsError = "Missing 'Sys.Audit' permission for this container. Update your API Token.";
-            return;
-        }
-
-        if (!res.data || res.data.length === 0) {
-            metricsError = "No telemetry data available for this container yet.";
-            return;
-        }
-
-        const validData = res.data.filter((d: any) => d.cpu !== undefined && d.cpu !== null);
-        const labels = validData.map((d: any) => {
-          const date = new Date(d.time * 1000);
-          return `${date.getHours()}:${date.getMinutes().toString().padStart(2, '0')}`;
-        });
-        
-        const cpuData = validData.map((d: any) => (d.cpu * 100).toFixed(1));
-        const ramData = validData.map((d: any) => {
-          if (d.memused && d.memtotal) return ((d.memused / d.memtotal) * 100).toFixed(1);
-          return 0;
-        });
-
-        metricsChartInstance = new Chart(metricsChartCanvas, {
-          type: 'line',
-          data: {
-            labels,
-            datasets: [
-              { label: 'CPU Usage (%)', data: cpuData, borderColor: '#38bdf8', backgroundColor: 'rgba(56, 189, 248, 0.15)', fill: true, tension: 0.4 },
-              { label: 'RAM Usage (%)', data: ramData, borderColor: '#c084fc', backgroundColor: 'rgba(192, 132, 252, 0.15)', fill: true, tension: 0.4 }
-            ]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            interaction: { mode: 'index', intersect: false },
-            scales: {
-              y: { beginAtZero: true, max: 100, grid: { color: '#334155' } },
-              x: { grid: { display: false } }
-            },
-            plugins: { legend: { labels: { color: '#e2e8f0' } } }
-          }
-        });
-      }, 100);
-    } catch(err: any) {
-      metricsError = "Failed to fetch telemetry data.";
-    }
-  }
-
-  function closeMetrics() {
-    activeMetricsId = null;
-    if (metricsChartInstance) {
-      metricsChartInstance.destroy();
-      metricsChartInstance = null;
+      try { await refreshStats(); } finally { mutating = false; }
     }
   }
 
   onMount(() => {
-    fetchContainers();
-  });
-
-  onDestroy(() => {
-    closeConsole();
+    const navigate = () => {
+      vmid = selectedId();
+      tab = 'resources';
+      busy = '';
+      void tick().then(() => heading?.focus());
+    };
+    window.addEventListener('hashchange', navigate);
+    return () => window.removeEventListener('hashchange', navigate);
   });
 </script>
 
-<style>
-  .lxc-list {
-    display: flex;
-    flex-direction: column;
-    gap: 1.5rem;
-  }
-
-  .lxc-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 1rem;
-  }
-
-  .status-dot {
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-  }
-  
-  .status-dot.running {
-    background: #22c55e;
-    box-shadow: 0 0 8px rgba(34, 197, 94, 0.5);
-  }
-
-  .status-dot.stopped {
-    background: #ef4444;
-  }
-
-  .actions {
-    display: flex;
-    gap: 0.8rem;
-  }
-
-  .lxc-stats {
-    display: flex;
-    gap: 2rem;
-    color: #94a3b8;
-    font-size: 0.95rem;
-    margin-top: 1.5rem;
-    border-top: 1px solid #334155;
-    padding-top: 1rem;
-  }
-  
-  .stat span {
-    font-weight: 500;
-    color: #cbd5e1;
-  }
-
-  /* Flat Card */
-  .flat-card {
-    background: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 12px;
-    padding: 1.5rem;
-    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-    transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;
-  }
-  
-  .flat-card:hover {
-    border-color: #475569;
-    box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
-  }
-
-  /* Console Terminal Modal (Glass/Premium) */
-  .modal-backdrop {
-    position: fixed;
-    top: 0; left: 0; right: 0; bottom: 0;
-    background: rgba(15, 23, 42, 0.85);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-    backdrop-filter: blur(8px);
-  }
-
-  .terminal-window {
-    width: 90%;
-    max-width: 1000px;
-    height: 75vh;
-    background: #020617;
-    border: 1px solid #334155;
-    border-radius: 12px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
-  }
-
-  .terminal-header {
-    background: #0f172a;
-    padding: 1rem 1.5rem;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-family: monospace;
-    color: #94a3b8;
-    border-bottom: 1px solid #334155;
-  }
-
-  .close-btn {
-    background: transparent;
-    border: none;
-    color: #ef4444;
-    cursor: pointer;
-    font-size: 1.5rem;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 50%;
-    transition: background 0.2s;
-  }
-
-  .close-btn:hover {
-    background: rgba(239, 68, 68, 0.1);
-  }
-
-  .terminal-body {
-    flex-grow: 1;
-    padding: 1rem;
-    background: #020617;
-    overflow: hidden;
-  }
-
-  .filter-controls {
-    display: flex;
-    gap: 1rem;
-    align-items: center;
-    margin-bottom: 2rem;
-    flex-wrap: wrap;
-  }
-  
-  .search-input {
-    background: #0f172a;
-    border: 1px solid #334155;
-    border-radius: 8px;
-    color: #e2e8f0;
-    padding: 0.8rem 1rem;
-    font-size: 0.95rem;
-    outline: none;
-    min-width: 300px;
-    transition: border-color 0.2s;
-  }
-  .search-input:focus {
-    border-color: #38bdf8;
-  }
-
-  .flat-btn-outline {
-    background: transparent;
-    border: 1px solid #475569;
-    color: #cbd5e1;
-    border-radius: 8px;
-    padding: 0.8rem 1.2rem;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.2s;
-  }
-  .flat-btn-outline:hover {
-    border-color: #38bdf8;
-    color: #38bdf8;
-    background: rgba(56, 189, 248, 0.05);
-  }
-
-  .flat-btn-primary {
-    background: #38bdf8;
-    color: #0f172a;
-    border: none;
-    border-radius: 8px;
-    padding: 0.8rem 1.2rem;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background 0.2s;
-  }
-  .flat-btn-primary:hover:not(:disabled) {
-    background: #0ea5e9;
-  }
-</style>
-
-<div class="animate-fade-in">
-  <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 1.5rem;">
+<div class="guests">
+  {#if vmid}
+    <a class="back" href="#lxc"><Icon name="back" size={15} /> All guests</a>
+  {/if}
+  <header class="page-head">
     <div>
-      <h1 style="font-size: 2.2rem; font-weight: 600; color: #f8fafc; margin-bottom: 0.5rem;">Cluster Instances</h1>
-      <p style="color: #94a3b8; font-size: 1.05rem;">One-click lifecycle management and remote terminal diagnostics.</p>
+      <h1 tabindex="-1" bind:this={heading}>{vmid ? guest?.name || 'Guest ' + vmid : 'Guests'}</h1>
+      {#if guest}
+        <div class="context">
+          <span class="status" class:running={status(guest) === 'running'}>{status(guest)}</span>
+          <span>{label(guest)} {guest.vmid}</span>
+          <span>{guest.node}</span>
+          {#if status(guest) === 'running' && guest.uptime != null}<span>Up {elapsed(guest.uptime)}</span>{/if}
+          {#each tags(guest) as tag}<span class="tag">{tag}</span>{/each}
+        </div>
+      {:else if !vmid && $stats}
+        <p class="muted">{all.filter(g => g.type === 'lxc' && !g.template).length} containers
+          · {all.filter(g => g.type === 'qemu' && !g.template).length} virtual machines
+          {#if all.some(g => g.template)} · {all.filter(g => g.template).length} templates{/if}
+        </p>
+      {/if}
     </div>
-    <div style="display: flex; gap: 1rem;">
-      <button class="flat-btn-primary" on:click={fetchContainers} disabled={isFetching}>
-        {isFetching ? 'Refreshing...' : '🔄 Refresh List'}
+    <div class="actions">
+      <button class="secondary" on:click={refreshStats} disabled={$refreshing}>
+        <Icon name="refresh" size={15}/>{$refreshing ? 'Refreshing…' : 'Refresh'}
       </button>
+      {#if !vmid}
+        <a class="primary" href="#converter"><Icon name="plus" size={16} /> New container</a>
+      {:else if guest && guest.type === 'lxc' && !guest.template && !$readOnly}
+        {#if guest.status === 'running'}
+          <button class="secondary" disabled={!controlAvailable} on:click={() => guest && power(guest, 'restart')}>Restart</button>
+          <button class="secondary stop" disabled={!controlAvailable} on:click={() => guest && power(guest, 'stop')}>
+            <Icon name="stop" size={14} /> Stop
+          </button>
+        {:else if guest.status === 'stopped'}
+          <button class="primary" disabled={!controlAvailable} on:click={() => guest && power(guest, 'start')}>
+            <Icon name="play" size={14} /> Start
+          </button>
+        {/if}
+      {/if}
     </div>
-  </div>
+  </header>
 
-  <div class="filter-controls">
-    <input 
-      type="text" 
-      class="search-input" 
-      placeholder="Search instances by name or ID..." 
-      bind:value={searchQuery}
-      on:input={applyFilter}
-    />
-    <button class="flat-btn-outline" on:click={toggleFilter}>
-      {showHostableOnly ? 'Showing: Hostable Managed' : 'Showing: All Proxmox Instances'}
-    </button>
-  </div>
-
-  {#if containers.length === 0 && !isFetching}
-    <div class="flat-card" style="text-align: center; color: #94a3b8; padding: 4rem;">
-      <div style="font-size: 3rem; margin-bottom: 1rem;">📦</div>
-      No instances found matching the current filter.
+  {#if $statsError}
+    <div role="alert" class="notice error">
+      <Icon name="alert" size={16} />
+      <span>{$statsError} {#if $stats}Showing the last known values. Changes are paused.{/if}</span>
     </div>
   {/if}
 
-  <div class="lxc-list">
-    {#each containers as ct}
-      <div class="flat-card">
-        <div class="lxc-header">
-          <div style="display: flex; align-items: center; gap: 1.2rem;">
-            <div class="status-dot {ct.status}"></div>
-            <h3 style="font-size: 1.3rem; font-weight: 600; color: #f8fafc; display: flex; align-items: center; gap: 0.8rem; margin: 0;">
-              {ct.name} 
-              <span style="color: #64748b; font-size: 0.9rem; font-weight: normal;">#{ct.id}</span>
-              {#if ct.type === 'qemu'}
-                <span style="background: #334155; color: #cbd5e1; font-size: 0.75rem; padding: 3px 8px; border-radius: 6px; font-weight: 600;">VM</span>
-              {:else}
-                <span style="background: #0ea5e9; color: #0f172a; font-size: 0.75rem; padding: 3px 8px; border-radius: 6px; font-weight: bold;">LXC</span>
-              {/if}
-              {#if ct.tags && ct.tags.includes('hostable')}
-                <span style="background: rgba(56, 189, 248, 0.1); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.2); font-size: 0.75rem; padding: 2px 8px; border-radius: 6px;">managed by hostable</span>
-              {/if}
-            </h3>
+  {#if !$stats}
+    {#if !$statsError}<p role="status" class="muted">Loading guests…</p>{/if}
+  {:else if vmid}
+    {#if !guest}
+      <div class="panel empty">Guest {vmid} is missing from the current inventory.</div>
+    {:else}
+      {@const running = status(guest) === 'running'}
+      {@const lxc = guest.type === 'lxc' && !guest.template}
+      <section class="panel resources" aria-label="Current resource use">
+        {#each [
+          { name: 'CPU', icon: 'cpu', value: running ? guest.cpu : null, info: guest.maxcpu != null ? guest.maxcpu + (guest.maxcpu === 1 ? ' core' : ' cores') : '' },
+          { name: 'Memory', icon: 'memory', value: running ? ratio(guest.mem, guest.maxmem) : null, info: (running && guest.mem != null ? bytes(guest.mem) + ' / ' : '') + bytes(guest.maxmem) },
+          { name: 'Disk', icon: 'disk', value: running ? ratio(guest.disk, guest.maxdisk) : null, info: (running && guest.disk != null ? bytes(guest.disk) + ' / ' : '') + bytes(guest.maxdisk) }
+        ] as resource}
+          <div>
+            <span class="caption"><Icon name={resource.icon} size={15} />{resource.name}</span>
+            <div class="value">
+              <strong>{percent(resource.value)}</strong>
+              <span>{resource.info}</span>
+            </div>
+            <span class="meter"><i class:high={(resource.value ?? 0) >= 0.9} style:width={width(resource.value)}></i></span>
           </div>
-          
-          <div class="actions">
-            {#if ct.status === 'running'}
-              <button class="flat-btn-outline" title="View Telemetry Metrics" on:click={() => showMetrics(ct.id)}>📊 Metrics</button>
-              <button class="flat-btn-outline" title="Stop Instance" on:click={() => stopContainer(ct.id)}>⏹ Stop</button>
-              <button class="flat-btn-outline" title="Restart Instance" on:click={() => restartContainer(ct.id)}>🔄 Restart</button>
-              <button class="flat-btn-primary" title="Open Web Terminal Console" on:click={() => openConsole(ct.id)}>💻 Console</button>
-              <button class="flat-btn-outline" style="border-color: #a855f7; color: #d8b4fe;" title="Snapshots" on:click={() => openSnapshots(ct.id)}>📸 Snapshots</button>
-            {:else}
-              <button class="flat-btn-primary" title="Start Instance" on:click={() => startContainer(ct.id)}>▶ Start</button>
+        {/each}
+      </section>
+      {#if !lxc}
+        <div class="notice"><Icon name="server" size={16} />Manage {guest.template ? 'templates' : 'virtual machines'} in Proxmox. Hostable shows their current resource use.</div>
+      {:else}
+        {#if $readOnly}
+          <div class="notice"><Icon name="settings" size={16} />Proxmox is read-only. Power controls, console access and snapshot changes are unavailable.</div>
+        {/if}
+        <div class="panel detail">
+          <div class="tabs" role="group" aria-label="Guest details">
+            <button aria-pressed={tab === 'resources'} disabled={!!busy} on:click={() => tab = 'resources'}><Icon name="activity" size={15} />History</button>
+            <button aria-pressed={tab === 'snapshots'} disabled={!!busy} on:click={() => tab = 'snapshots'}><Icon name="clock" size={15} />Snapshots</button>
+            {#if canConsole}
+              <button aria-pressed={tab === 'console'} disabled={!controlAvailable} on:click={() => tab = 'console'}><Icon name="terminal" size={15} />Console</button>
+              {#if tab === 'console'}
+                <button class="close" on:click={() => tab = 'resources'}><Icon name="close" size={15} />Disconnect</button>
+              {/if}
             {/if}
           </div>
-        </div>
-        
-        <div class="lxc-stats">
-          <div class="stat"><span>RAM Limit:</span> {ct.mem}</div>
-          <div class="stat"><span>CPU Shares:</span> {ct.cpu}</div>
-        </div>
-      </div>
-    {/each}
-  </div>
-
-  <!-- Interactive Terminal Console Modal -->
-  {#if activeConsoleId}
-    <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
-    <div class="modal-backdrop" on:click={closeConsole}>
-      <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
-      <div class="terminal-window" on:click|stopPropagation>
-        <div class="terminal-header">
-          <div style="display: flex; align-items: center; gap: 0.5rem;">
-            <div class="status-dot running"></div>
-            <span>root@container-{activeConsoleId}:~#</span>
-          </div>
-          <button class="close-btn" on:click={closeConsole}>×</button>
-        </div>
-        <div class="terminal-body" bind:this={terminalRef}></div>
-      </div>
-    </div>
-  {/if}
-
-  <!-- Metrics Modal -->
-  {#if activeMetricsId}
-    <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
-    <div class="modal-backdrop" on:click={closeMetrics}>
-      <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
-      <div class="terminal-window" style="background: #0f172a;" on:click|stopPropagation>
-        <div class="terminal-header">
-          <div style="display: flex; align-items: center; gap: 0.5rem;">
-            <span>📊 Container #{activeMetricsId} Telemetry (Last Hour)</span>
-          </div>
-          <button class="close-btn" on:click={closeMetrics}>×</button>
-        </div>
-        <div style="padding: 1.5rem; height: calc(100% - 60px); display: flex; flex-direction: column;">
-          {#if metricsError}
-            <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid #f59e0b; color: #fbbf24; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; font-size: 0.95rem; display: flex; align-items: center; gap: 0.8rem;">
-              <span style="font-size: 1.2rem;">⚠️</span>
-              {metricsError}
-            </div>
+          {#if busy || mutating}
+            <div class="pending" role="status">{busy || 'Waiting for Proxmox…'}</div>
           {/if}
-          <div style="flex: 1; position: relative;" style:opacity={metricsError ? '0.3' : '1'}>
-            <canvas bind:this={metricsChartCanvas}></canvas>
-          </div>
+          {#key guest.vmid}
+            {#if tab === 'snapshots'}
+              <GuestSnapshots vmid={guest.vmid} bind:busy disabled={mutating} />
+            {:else if tab === 'console' && canConsole}
+              <GuestConsole vmid={guest.vmid} />
+            {:else}
+              <GuestHistory vmid={guest.vmid} />
+            {/if}
+          {/key}
         </div>
-      </div>
+      {/if}
+    {/if}
+  {:else}
+    <div class="tools">
+      <label class="search">
+        <Icon name="search" size={16} />
+        <input type="search" bind:value={query} aria-label="Search guests" placeholder="Search name, ID, node or tag" />
+      </label>
+      <select bind:value={kind} aria-label="Guest type">
+        <option value="all">All guests</option>
+        <option value="lxc">Containers</option>
+        <option value="qemu">Virtual machines</option>
+        <option value="hostable">Hostable tag</option>
+      </select>
+      <select bind:value={sort} aria-label="Sort guests">
+        <option value="id">Sort by ID</option>
+        <option value="name">Name A–Z</option>
+        <option value="cpu">Highest CPU</option>
+        <option value="memory">Highest memory %</option>
+        <option value="disk">Highest disk %</option>
+      </select>
     </div>
-  {/if}
-
-  <!-- Snapshots Modal -->
-  {#if showSnapshotModal}
-    <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
-    <div class="modal-backdrop" on:click={closeSnapshots}>
-      <div class="flat-card" style="width: 600px; max-width: 90vw; max-height: 85vh; overflow-y: auto;" on:click|stopPropagation>
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
-          <h2 style="font-size: 1.5rem; color: #f8fafc; margin: 0;">📸 Snapshots for Container #{activeSnapshotVmid}</h2>
-          <button class="close-btn" style="color: #94a3b8; font-size: 1.5rem; background: none; border: none; cursor: pointer;" on:click={closeSnapshots}>×</button>
-        </div>
-
-        <div style="background: rgba(15, 23, 42, 0.5); padding: 1.5rem; border-radius: 8px; margin-bottom: 1.5rem; border: 1px solid #1e293b;">
-          <h3 style="margin-top: 0; color: #e2e8f0; font-size: 1.1rem; margin-bottom: 1rem;">Create New Snapshot</h3>
-          <div style="display: flex; flex-direction: column; gap: 1rem;">
-            <div>
-              <label for="snapname" style="display: block; color: #94a3b8; margin-bottom: 0.3rem; font-size: 0.9rem;">Snapshot Name (no spaces)</label>
-              <input id="snapname" type="text" class="search-input" style="width: 100%; box-sizing: border-box;" bind:value={newSnapshotName} placeholder="e.g. before-update" />
-            </div>
-            <div>
-              <label for="snapdesc" style="display: block; color: #94a3b8; margin-bottom: 0.3rem; font-size: 0.9rem;">Description (Optional)</label>
-              <input id="snapdesc" type="text" class="search-input" style="width: 100%; box-sizing: border-box;" bind:value={newSnapshotDesc} placeholder="What is this snapshot for?" />
-            </div>
-            <button class="flat-btn-primary" style="align-self: flex-start; background: #a855f7; color: white;" on:click={createSnapshot} disabled={isCreatingSnapshot || !newSnapshotName}>
-              {isCreatingSnapshot ? 'Creating...' : '💾 Take Snapshot'}
-            </button>
-          </div>
-        </div>
-
-        <h3 style="color: #e2e8f0; font-size: 1.1rem; margin-bottom: 1rem; border-bottom: 1px solid #1e293b; padding-bottom: 0.5rem;">Existing Snapshots</h3>
-        
-        {#if isFetchingSnapshots}
-          <div style="text-align: center; padding: 2rem; color: #94a3b8;">Loading snapshots...</div>
-        {:else if snapshots.length === 0}
-          <div style="text-align: center; padding: 2rem; color: #64748b; background: rgba(0,0,0,0.2); border-radius: 8px;">No snapshots found.</div>
-        {:else}
-          <div style="display: flex; flex-direction: column; gap: 0.8rem;">
-            {#each snapshots as snap}
-              <div style="display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 1rem; border-radius: 8px; border: 1px solid #1e293b;">
-                <div>
-                  <div style="font-weight: 600; color: #f8fafc; font-size: 1.1rem;">{snap.name}</div>
-                  {#if snap.description}
-                    <div style="color: #94a3b8; font-size: 0.9rem; margin-top: 0.2rem;">{snap.description}</div>
-                  {/if}
-                  <div style="color: #64748b; font-size: 0.8rem; margin-top: 0.2rem;">
-                    {#if snap.snaptime}
-                      {new Date(snap.snaptime * 1000).toLocaleString()}
-                    {/if}
-                  </div>
-                </div>
-                <div style="display: flex; gap: 0.5rem;">
-                  <button class="flat-btn-primary" style="padding: 0.4rem 0.8rem; font-size: 0.85rem; background: #10b981; color: white;" on:click={() => rollbackSnapshot(snap.name)}>⏪ Restore</button>
-                  <button class="flat-btn-outline" style="padding: 0.4rem 0.8rem; font-size: 0.85rem; border-color: #ef4444; color: #ef4444;" on:click={() => deleteSnapshot(snap.name)}>🗑️ Delete</button>
-                </div>
-              </div>
-            {/each}
-          </div>
-        {/if}
+    <section class="panel list" aria-label="Guest inventory">
+      <div class="tabs" role="group" aria-label="Guest status">
+        {#each filters as filter}
+          <button aria-pressed={state === filter} on:click={() => state = filter}>
+            {filter}
+            <span>{filter === 'All' ? scope.length : scope.filter(g => status(g) === filter.toLowerCase()).length}</span>
+          </button>
+        {/each}
       </div>
-    </div>
+      <div class="row labels" aria-hidden="true">
+        <span>Guest</span><span>Status</span><span>CPU</span><span>Memory</span><span>Disk</span><span>Uptime</span>
+      </div>
+      {#each guests as g (g.vmid)}
+        {@const running = status(g) === 'running'}
+        <a class="row item" href={'#lxc/' + g.vmid}>
+          <div class="identity">
+            <span class="symbol"><Icon name={g.type === 'qemu' ? 'server' : 'box'} size={18} /></span>
+            <div>
+              <strong title={g.name}>{g.name || label(g) + ' ' + g.vmid}</strong>
+              <span>{label(g)} {g.vmid} · {g.node}</span>
+            </div>
+          </div>
+          <span class="status" class:running>{status(g)}</span>
+          <div class="field cpu"><span>CPU</span>{running ? percent(g.cpu) : '—'}</div>
+          {#each [{ label: 'Memory', used: g.mem, total: g.maxmem }, { label: 'Disk', used: g.disk, total: g.maxdisk }] as resource}
+            {@const fraction = running ? ratio(resource.used, resource.total) : null}
+            <div class="field metric">
+              <span>{resource.label}</span>
+              <div>{running && resource.used != null ? bytes(resource.used) : '—'} <small>/ {bytes(resource.total)}</small></div>
+              <span class="meter"><i class:high={(fraction ?? 0) >= 0.9} style:width={width(fraction)}></i></span>
+            </div>
+          {/each}
+          <div class="field uptime"><span>Uptime</span>{running ? elapsed(g.uptime) : '—'}</div>
+          <div class="open"><Icon name="chevron" size={16} /></div>
+        </a>
+      {:else}
+        <div class="empty">
+          {#if all.length}
+            No guests match your filters.
+            <button class="secondary" on:click={reset}>Clear filters</button>
+          {:else}
+            No guests are visible to this Proxmox account.
+          {/if}
+        </div>
+      {/each}
+    </section>
   {/if}
 </div>
+
+<style>
+  .guests { container-type: inline-size; font-variant-numeric: tabular-nums; }
+  .page-head, .actions, .context, .back, .caption, .value, .identity, .status, .notice, .tabs, .tabs button, a.primary, .empty, .symbol { display: flex; align-items: center; gap: 8px; }
+  .page-head { flex-wrap: wrap; justify-content: space-between; gap: 18px; margin-bottom: 22px; }
+  .page-head > div { min-width: 0; }
+  .page-head h1 { margin: 0; overflow-wrap: anywhere; outline: 0; }
+  .page-head p, .context { margin: 6px 0 0; font-size: 13px; }
+  .context { flex-wrap: wrap; gap: 6px 14px; color: var(--muted); }
+  .tag { background: var(--raised); color: var(--text); font-size: 12px; padding: 2px 6px; border-radius: 5px; overflow-wrap: anywhere; }
+  .actions { flex-wrap: wrap; }
+  a { text-decoration: none; }
+  .back { width: fit-content; color: var(--muted); margin-bottom: 18px; font-size: 13px; }
+  .back:hover { color: var(--accent); }
+  a.primary { padding: 0 14px; min-height: 36px; border-radius: 8px; background: var(--accent); color: #10251b; font-size: 13px; font-weight: 600; }
+  a.primary:hover { filter: brightness(1.08); }
+  button.stop { color: var(--danger); }
+  .notice { margin-bottom: 18px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .notice.error { color: var(--warn); }
+  .panel { background: var(--panel); border: 1px solid var(--line); padding: 0; margin: 0; overflow: hidden; border-radius: 12px; }
+  .tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; margin-bottom: 18px; }
+  .search { display: block; position: relative; }
+  .search :global(svg) { color: var(--muted); position: absolute; top: 50%; transform: translateY(-50%); left: 12px; pointer-events: none; }
+  .search input, select { width: 100%; min-width: 0; height: 38px; font-size: 13px; }
+  .search input { padding-left: 36px; }
+  .list, .detail { overflow: hidden; }
+  .tabs { border-bottom: 1px solid var(--line); padding: 0 18px; gap: 20px; flex-wrap: wrap; row-gap: 0; }
+  .tabs button { position: relative; background: none; border: none; padding: 14px 0; margin: 0; border-radius: 0; height: 48px; color: var(--muted); font-size: 13px; font-weight: 550; }
+  .tabs button:hover, .tabs button[aria-pressed="true"] { color: var(--text); }
+  .tabs button[aria-pressed="true"]::after { content: ''; position: absolute; bottom: -1px; left: 0; right: 0; height: 2px; background: var(--accent); }
+  .tabs button span { font-size: 11px; padding: 1px 6px; background: var(--raised); color: var(--muted); border-radius: 5px; }
+  .tabs button[aria-pressed="true"] span { color: var(--accent); }
+  .tabs button.close { margin-left: auto; }
+  .pending { padding: 10px 16px; background: var(--raised); color: var(--muted); font-size: 13px; }
+  .row { display: grid; grid-template-columns: minmax(0, 2.3fr) minmax(82px, .9fr) minmax(50px, .6fr) repeat(2, minmax(118px, 1.42fr)) minmax(58px, .75fr) 16px; gap: 14px; align-items: center; padding: 13px 18px; }
+  .labels { padding-block: 10px; color: var(--muted); font-size: 12px; }
+  .item { color: var(--text); font-size: 13px; border-top: 1px solid var(--line); }
+  .item:hover, .item:focus-visible { background: var(--raised); }
+  .item:focus-visible, .tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .identity { gap: 12px; }
+  .identity, .identity > div { min-width: 0; }
+  .identity strong, .identity div span { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+  .identity strong { font-size: 14px; font-weight: 550; }
+  .identity div span { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .symbol { border: 1px solid var(--line); border-radius: 8px; width: 34px; height: 34px; justify-content: center; flex-shrink: 0; color: var(--muted); }
+  .item:hover .symbol, .item:hover .open { color: var(--accent); }
+  .status { text-transform: capitalize; color: var(--muted); font-size: 12px; }
+  .status::before { content: ''; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+  .running { color: var(--accent); }
+  .open, .uptime { color: var(--muted); }
+  .field > span:first-child { position: absolute; clip-path: inset(50%); overflow: hidden; white-space: nowrap; width: 1px; height: 1px; }
+  .metric { font-size: 12px; min-width: 0; }
+  .metric small { font-size: inherit; color: var(--muted); }
+  .meter { display: block; height: 4px; border-radius: 3px; background: var(--line); overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+  .meter i.high { background: var(--warn); }
+  .metric .meter { margin-top: 6px; width: 90%; }
+  .empty { padding: 38px 16px; color: var(--muted); flex-wrap: wrap; gap: 12px; justify-content: center; }
+  .resources { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 20px; }
+  .resources > div { padding: 20px; }
+  .resources > div + div { border-left: 1px solid var(--line); }
+  .caption { color: var(--muted); font-size: 13px; }
+  .value { flex-wrap: wrap; justify-content: space-between; align-items: baseline; margin: 12px 0; color: var(--muted); font-size: 12px; }
+  .value strong { font-size: 23px; letter-spacing: -.03em; color: var(--text); font-weight: 550; }
+  @container (max-width: 830px) {
+    .row { grid-template-columns: minmax(0, 2fr) 78px 46px repeat(2, minmax(113px, 1.36fr)) 16px; gap: 10px; padding-inline: 14px; }
+    .uptime, .labels span:last-child { display: none; }
+    .resources > div { padding: 16px; }
+  }
+  @container (max-width: 660px) {
+    .tools { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .search { grid-column: 1 / -1; }
+    .tools select { padding-inline: 8px; }
+    .labels { display: none; }
+    .item { grid-template-columns: minmax(40px, .52fr) repeat(2, minmax(0, 1fr)); grid-template-rows: auto auto; row-gap: 16px; position: relative; padding-block: 15px; }
+    .identity { grid-column: 1 / 3; gap: 9px; }
+    .status { justify-self: end; }
+    .field > span:first-child { position: static; display: block; width: auto; height: auto; font-size: 11px; color: var(--muted); clip-path: none; margin-bottom: 4px; }
+    .field { align-self: start; font-size: 12px; }
+    .open { display: none; }
+    .resources { grid-template-columns: 1fr; }
+    .resources > div + div { border-left: none; border-top: 1px solid var(--line); }
+    .resources > div { display: grid; grid-template-columns: 84px 1fr; align-items: center; }
+    .value { margin: 0; gap: 4px; justify-content: flex-end; }
+    .value strong { font-size: 17px; margin-right: auto; }
+    .resources .meter { grid-column: 1 / -1; margin-top: 10px; }
+    .tabs { gap: 0 14px; padding-inline: 14px; }
+    .tabs button { font-size: 12px; gap: 5px; }
+  }
+  @container (max-width: 380px) {
+    .detail .tabs :global(svg), .symbol { display: none; }
+    .item { grid-template-columns: 48px repeat(2, minmax(0, 1fr)); gap: 12px 8px; }
+    .metric small { display: block; }
+    .tools select, .tabs button { font-size: 12px; }
+  }
+</style>

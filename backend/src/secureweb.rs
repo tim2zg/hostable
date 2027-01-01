@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -494,13 +494,20 @@ pub async fn get_routes(
 pub async fn add_route(
     _auth: crate::RequireAuth,
     State(state): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<SecureWebRoute>,
 ) -> impl IntoResponse {
-    state
-        .secureweb
-        .register_route(payload)
-        .await
-        .map(|()| Json(json!({"status": "ok"})))
+    // New hostnames must stay create-only even if another operator registered
+    // one since the list loaded. Existing API callers and edits still upsert.
+    let result = match headers.get("x-hostable-create-only") {
+        None => state.secureweb.register_route(payload).await,
+        Some(value) if value == "true" => state.secureweb.create_route(payload).await,
+        Some(_) => Err(GatewayError(
+            StatusCode::BAD_REQUEST,
+            "Set X-Hostable-Create-Only to true or omit the header.".into(),
+        )),
+    };
+    result.map(|()| Json(json!({"status": "ok"})))
 }
 
 pub async fn delete_route(

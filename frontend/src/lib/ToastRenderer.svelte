@@ -1,80 +1,62 @@
 <script lang="ts">
   import { toasts } from './toast';
-  import { fade, fly } from 'svelte/transition';
 </script>
 
-<style>
-  .toast-container {
-    position: fixed;
-    bottom: 2rem;
-    right: 2rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.8rem;
-    z-index: 9999;
-    pointer-events: none; /* Let clicks pass through the container */
-  }
-
-  .toast {
-    pointer-events: auto; /* Re-enable clicks for individual toasts */
-    min-width: 300px;
-    background: #1e293b;
-    border-radius: 8px;
-    padding: 1rem 1.2rem;
-    display: flex;
-    align-items: center;
-    gap: 1rem;
-    box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.5), 0 4px 6px -2px rgba(0, 0, 0, 0.25);
-    border-left: 4px solid #38bdf8;
-    color: #f8fafc;
-    font-size: 0.95rem;
-    font-weight: 500;
-  }
-
-  .toast.success { border-left-color: #10b981; }
-  .toast.error { border-left-color: #ef4444; }
-  .toast.info { border-left-color: #38bdf8; }
-  .toast.warn { border-left-color: #f59e0b; }
-
-  .icon {
-    font-size: 1.2rem;
-  }
-
-  .message {
-    flex-grow: 1;
-  }
-
-  .close-btn {
-    background: none;
-    border: none;
-    color: #94a3b8;
-    cursor: pointer;
-    font-size: 1.2rem;
-    padding: 0;
-    margin: 0;
-    line-height: 1;
-  }
-
-  .close-btn:hover {
-    color: #e2e8f0;
-  }
-</style>
-
-<div class="toast-container">
+<div class="notifications" aria-live="polite" aria-relevant="additions">
   {#each $toasts as t (t.id)}
-    <div 
-      class="toast {t.type}" 
-      in:fly="{{ y: 20, duration: 300 }}" 
-      out:fade="{{ duration: 200 }}"
-    >
-      <span class="icon">
-        {#if t.type === 'success'}✅{/if}
-        {#if t.type === 'error'}❌{/if}
-        {#if t.type === 'info'}ℹ️{/if}
-        {#if t.type === 'warn'}⚠️{/if}
-      </span>
+    <div class="toast" data-kind={t.type}>
       <span class="message">{t.message}</span>
-      <button class="close-btn" on:click={() => toasts.remove(t.id)}>×</button>
+      <button aria-label="Dismiss notification" on:click={() => toasts.remove(t.id)}>
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="M5 5L15 15M5 15L15 5"/>
+        </svg>
+      </button>
     </div>
   {/each}
 </div>
+
+<style>
+  .notifications {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    display: grid;
+    gap: 8px;
+    z-index: 9999;
+    pointer-events: none;
+    width: min(360px, calc(100vw - 36px));
+  }
+  .toast {
+    pointer-events: auto;
+    background: var(--raised);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 10px 10px 14px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    box-shadow: 0 6px 24px rgb(0 0 0 / 24%);
+  }
+  .toast::before {
+    content: '';
+    width: 8px;
+    height: 8px;
+    flex-shrink: 0;
+    background: var(--muted);
+    border-radius: 50%;
+  }
+  [data-kind="success"]::before { background: var(--accent); }
+  [data-kind="error"]::before { background: var(--danger); }
+  [data-kind="warn"]::before { background: var(--warn); }
+  .message { flex-grow: 1; overflow-wrap: anywhere; }
+  button {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    min-height: 0;
+    padding: 5px;
+    display: inline-flex;
+  }
+  button:hover { color: var(--text); }
+</style>
