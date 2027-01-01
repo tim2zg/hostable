@@ -114,7 +114,12 @@ impl OciImageRef {
         let (registry, repo_part) =
             if parts.len() > 1 && (parts[0].contains('.') || parts[0].contains(':')) {
                 // First part contains dots or colons, so it's a registry domain (e.g. ghcr.io)
-                (parts[0].to_string(), parts[1..].join("/"))
+                // docker.io is the Hub image namespace. Its registry API lives on registry-1.
+                let registry = match parts[0] {
+                    "docker.io" | "index.docker.io" => "registry-1.docker.io",
+                    name => name,
+                };
+                (registry.to_string(), parts[1..].join("/"))
             } else {
                 // Default to Docker Hub
                 ("registry-1.docker.io".to_string(), img_ref.to_string())
@@ -1865,6 +1870,22 @@ mod tests {
         assert_eq!(img.registry, "registry-1.docker.io");
         assert_eq!(img.repository, "library/alpine");
         assert_eq!(img.tag, "3.19");
+
+        for alias in [
+            "nginx:alpine",
+            "docker.io/nginx:alpine",
+            "docker.io/library/nginx:alpine",
+            "index.docker.io/library/nginx:alpine",
+        ] {
+            let image = OciImageRef::parse(alias).unwrap();
+            assert_eq!(image.registry, "registry-1.docker.io");
+            assert_eq!(image.repository, "library/nginx");
+            assert_eq!(image.tag, "alpine");
+        }
+        let namespace = OciImageRef::parse("docker.io/company/project:1").unwrap();
+        assert_eq!(namespace.repository, "company/project");
+        let other = OciImageRef::parse("docker.io.example.org/project:1").unwrap();
+        assert_eq!(other.registry, "docker.io.example.org");
 
         // Custom Repository
         let img = OciImageRef::parse("linuxserver/jellyfin:noble").unwrap();

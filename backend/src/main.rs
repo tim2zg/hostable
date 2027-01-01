@@ -678,7 +678,12 @@ pub async fn get_bridges_handler(
 ) -> Result<Json<Vec<String>>, (StatusCode, String)> {
     let node = selected_node(&state, query)?;
     match state.proxmox.get_network_bridges(&node).await {
-        Ok(bridges) => Ok(Json(bridges)),
+        Ok(mut bridges) => {
+            // The first entry is the automatic choice in Settings and all deployment forms.
+            let preferred = env::var("HOSTABLE_DEFAULT_BRIDGE").unwrap_or_else(|_| "vmbr0".into());
+            bridges.sort_by_key(|bridge| (bridge != &preferred, bridge != "vmbr0"));
+            Ok(Json(bridges))
+        }
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }

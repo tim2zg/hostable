@@ -56,7 +56,6 @@ curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' "$base/
 [[ $(wc -c < "$work/provenance") -le 4194304 ]] || { echo "Release provenance exceeds 4 MiB"; exit 1; }
 gh attestation verify "$work/hostable-linux-amd64" --bundle "$work/provenance" \
   --repo tim2zg/hostable --hostname github.com \
-  --signer-workflow tim2zg/hostable/.github/workflows/release.yml \
   --cert-identity-regex '^https://github\.com/tim2zg/hostable/\.github/workflows/release\.yml@refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$' \
   --cert-oidc-issuer https://token.actions.githubusercontent.com \
   --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners \

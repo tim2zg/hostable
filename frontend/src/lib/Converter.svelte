@@ -80,7 +80,7 @@
       if(!infra.nodes.includes(node))throw new Error('Choose an available node in Resources.');
       storage=infra.root.includes(storage)?storage:infra.root[0]||'';
       templateStorage=infra.templates.includes(templateStorage)?templateStorage:infra.templates[0]||'';
-      bridge=infra.bridges.includes(bridge)?bridge:infra.bridges.includes('vmbr0')?'vmbr0':infra.bridges[0]||'';
+      bridge=infra.bridges.includes(bridge)?bridge:infra.bridges[0]||'';
       if(omada){
         const rows=await apiGet('/node/templates?node='+encodeURIComponent(node));
         if(request!==discovery)return;

@@ -126,9 +126,13 @@
   }
   onMount(() => {
     void verify();
+    const desktop = window.matchMedia('(min-width: 951px)');
+    const closeMenu = () => { if (desktop.matches) sidebarOpen = false; };
+    desktop.addEventListener('change', closeMenu);
     window.addEventListener('hostable-logout', signOut);
     document.addEventListener('visibilitychange', poll);
     return () => {
+      desktop.removeEventListener('change', closeMenu);
       window.removeEventListener('hostable-logout', signOut);
       document.removeEventListener('visibilitychange', poll);
       window.clearInterval(timer);
@@ -171,7 +175,7 @@
         </div>
       </header>
       <main class="main-content" tabindex="-1" bind:this={main}>
-        {#if $statsError}<div role="alert" class="outage">{$statsError} {#if $lastUpdate}Showing data from {new Date($lastUpdate).toLocaleTimeString()}.{/if} <button on:click={refreshStats}>Retry</button></div>{/if}
+        {#if $statsError && page.id !== 'lxc'}<div role="alert" class="outage">{$statsError} {#if $lastUpdate}Showing data from {new Date($lastUpdate).toLocaleTimeString()}.{/if} <button on:click={refreshStats}>Retry</button></div>{/if}
         {#await page.load()}
           <p class="muted" role="status">Opening {page.label}…</p>
         {:then view}

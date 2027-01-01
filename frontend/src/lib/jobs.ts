@@ -40,5 +40,13 @@ export type Infrastructure = { nodes: string[]; defaultNode?: string; root: stri
 export async function infrastructure(node = ''): Promise<Infrastructure> {
   const query = node ? '?node=' + encodeURIComponent(node) : '';
   const [n,s,b] = await Promise.all([apiGet('/nodes'),apiGet('/node/storages' + query),apiGet('/node/bridges' + query)]);
-  return { defaultNode: n.default_node, nodes: n.data.map((r: any) => r.node), root: s.data.filter((r: any) => r.content?.split(',').includes('rootdir') && r.active !== 0).map((r: any) => r.storage), templates: s.data.filter((r: any) => r.content?.split(',').includes('vztmpl') && r.active !== 0).map((r: any) => r.storage), bridges: b };
+  type Pool = {content?:string; storage:string; enabled?:boolean|number; active?:boolean|number};
+  const available = (kind: string) => s.data
+    .filter((p:Pool) => p.content?.split(',').includes(kind)
+      && p.active !== 0 && p.active !== false && p.enabled !== 0 && p.enabled !== false)
+    .map((p:Pool) => p.storage);
+  return {
+    defaultNode: n.default_node, nodes: n.data.map((r: {node:string}) => r.node),
+    root: available('rootdir'), templates: available('vztmpl'), bridges: b
+  };
 }

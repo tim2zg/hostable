@@ -91,7 +91,7 @@ def verify_candidate(stage, version):
         attested = subprocess.run([
             'gh', 'attestation', 'verify', str(binary), '--bundle', str(bundle),
             '--repo', 'tim2zg/hostable', '--hostname', 'github.com',
-            '--signer-workflow', 'tim2zg/hostable/.github/workflows/release.yml',
+            # gh permits one identity selector. This matches both the workflow and its ref.
             '--cert-identity-regex', identity,
             '--cert-oidc-issuer', 'https://token.actions.githubusercontent.com',
             '--predicate-type', 'https://slsa.dev/provenance/v1',

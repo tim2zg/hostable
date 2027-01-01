@@ -74,7 +74,17 @@ class UpdateWorker(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[:3], ['gh','attestation','verify'])
             self.assertIn('--deny-self-hosted-runners', command)
-            self.assertIn('tim2zg/hostable/.github/workflows/release.yml', command)
+            # gh rejects simultaneous --signer-workflow and --cert-identity-regex.
+            self.assertNotIn('--signer-workflow', command)
+            self.assertEqual(command[command.index('--repo') + 1], 'tim2zg/hostable')
+            rule = command[command.index('--cert-identity-regex') + 1]
+            path = 'https://github.com/tim2zg/hostable/.github/workflows/release.yml@refs/'
+            self.assertRegex(path + 'heads/main', rule)
+            self.assertRegex(path + 'tags/v1.5.20', rule)
+            for invalid in ('heads/main-test', 'heads/other', 'tags/v1.5.19'):
+                self.assertNotRegex(path + invalid, rule)
+            self.assertNotRegex(path.replace('release.yml', 'other.yml') + 'heads/main', rule)
+            self.assertNotRegex(path.replace('tim2zg', 'other') + 'heads/main', rule)
         (self.stage / 'provenance').unlink()
         with patch.object(worker.subprocess, 'run') as run:
             with self.assertRaisesRegex(ValueError, 'provenance'):
