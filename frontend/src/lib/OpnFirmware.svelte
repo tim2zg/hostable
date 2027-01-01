@@ -76,7 +76,7 @@
       {/if}
     {/if}
     {#if !state.allow_updates}
-      <p class="muted">Installation is disabled. Enable it on the manager to allow manually confirmed updates.</p>
+      <p class="muted">Installation is disabled. <a href="#opnsense">Edit the firewall connection</a> to allow manually confirmed updates.</p>
     {/if}
     {#if review && !error}
       <form on:submit|preventDefault={()=>request('install')}>

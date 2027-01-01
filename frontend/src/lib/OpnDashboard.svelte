@@ -1,12 +1,25 @@
+<script lang="ts" module>
+  type Gateway={name:string,address:string,state:string,delay:string,loss:string};
+  export type Snapshot={configured:boolean,allow_updates?:boolean,origin:string,name:string,version:string,at:number,
+    firmware:string,uptime:string,load:string,used:string,total:string,gateways:Gateway[],missing:string[]};
+</script>
+
 <script lang="ts">
   import {onMount} from 'svelte';
   import {apiGet} from './api';
+  import Icon from './Icon.svelte';
   export let compact=false;
 
-  type Gateway={name:string,address:string,state:string,delay:string,loss:string};
-  type Snapshot={configured:boolean,origin:string,name:string,version:string,at:number,
-    firmware:string,uptime:string,load:string,used:string,total:string,gateways:Gateway[],missing:string[]};
   let data:Snapshot|undefined;
+  let editing=false;
+  let submitting=false;
+  let saved=false;
+  function connected(result:Snapshot) {
+    data=result;
+    editing=false;
+    error='';
+    saved=true;
+  }
   let busy=false, error='';
   const mb=(bytes:string)=>Math.round(Number(bytes)/1048576).toLocaleString();
   const metric=(value:string)=>value && value!=='~' ? value : '—';
@@ -17,8 +30,9 @@
   $: available=['update','upgrade'].includes(data?.firmware||'');
   const controller = new AbortController();
   async function refresh(){
-    if(busy)return;
+    if(busy || editing || submitting)return;
     busy=true;
+    saved=false;
     try{data=await apiGet('/opnsense/dashboard', controller.signal);error='';}
     catch(e:any){if (!controller.signal.aborted) error=e.message;}
     finally{busy=false;}
@@ -54,17 +68,43 @@
   <section class="platform" aria-label="OPNsense dashboard">
     <header class="page-head">
       <div><h1>OPNsense</h1><p class="muted">Firewall and gateway health</p></div>
-      <div class="actions"><a href="#workloads/opnsense">Firmware updates →</a>
-        <button class="secondary" disabled={busy} on:click={refresh}>{busy?'Refreshing…':'Refresh'}</button></div>
+      {#if !editing}
+        <div class="actions">
+          <a href="#workloads/opnsense">Firmware updates →</a>
+          {#if data?.configured || (error && !data)}
+            <button disabled={busy} on:click={()=>{ editing=true; saved=false; }}>
+              <Icon name="settings" size={15}/>Replace connection
+            </button>
+          {/if}
+          <button class="secondary" disabled={busy || submitting} on:click={refresh}>
+            <Icon name="refresh" size={15}/>{busy?'Refreshing…':'Refresh'}
+          </button>
+        </div>
+      {/if}
     </header>
-    {#if error}<p class="error" role="alert">{error} {data?.configured?'Showing the last successful reading.':''}</p>{/if}
-    {#if data?.configured}
+    {#if error && !editing}<p class="error" role="alert">{error} {data?.configured?'Showing the last successful reading.':''}</p>{/if}
+    {#if editing || data?.configured===false}
+      {#await import('./OpnConnection.svelte')}
+        <p class="muted" role="status">Opening connection settings…</p>
+      {:then form}
+        <svelte:component this={form.default} replace={editing} origin={data?.origin || ''}
+          bind:submitting onConnected={connected} onCancel={()=>editing=false}/>
+      {:catch}
+        <p class="error" role="alert">Could not load setup. Reload Hostable and try again.</p>
+      {/await}
+    {:else if data?.configured}
+      {#if saved}<p class="good" role="status"><Icon name="check" /> Firewall connected. Settings saved.</p>{/if}
       <div class="panel">
         <header>
           <div><h2>{data.name||'Firewall'}</h2>
             <span class="muted">Updated {new Date(data.at*1000).toLocaleTimeString()} · Refreshes every 30 seconds</span>
           </div>
-          <a href={data.origin} target="_blank" rel="noreferrer">Open OPNsense ↗</a>
+          <div class="actions">
+            {#if data.allow_updates !== undefined}
+              <span class="badge">{data.allow_updates ? 'Manual updates enabled' : 'Monitoring only'}</span>
+            {/if}
+            <a href={data.origin} target="_blank" rel="noreferrer">Open OPNsense ↗</a>
+          </div>
         </header>
         {#if data.missing.length}<p class="warn">Unavailable — {data.missing.join(', ')}. Check the API account permissions.</p>{/if}
         <div class="metrics">
@@ -95,32 +135,6 @@
           </table></div>
         {:else}<p class="muted">No gateway readings available.</p>{/if}
       </div>
-    {:else if data}
-      <div class="panel connection">
-        <div class="row">
-          <h2>Connect a firewall</h2>
-          <span class="badge">Setup required</span>
-        </div>
-        <p class="muted">Track uptime, memory, gateway latency and firmware from Hostable.</p>
-        <ol>
-          <li>
-            <strong>Create a dedicated OPNsense API account</strong>
-            <p>Grant access to the dashboard, gateway status and firmware as needed. Generate an
-              <a href="https://docs.opnsense.org/development/how-tos/api.html" target="_blank" rel="noreferrer">API key ↗</a>
-              and keep the credentials file private.</p>
-          </li>
-          <li>
-            <strong>Connect from the Hostable manager</strong>
-            <p>Run this in the Hostable checkout. Replace the example URL and data directory with your own.</p>
-            <pre>python3 scripts/connect-opnsense.py --data-dir /etc/hostable --url https://firewall.example.org</pre>
-            <p>Enter the API key and secret when prompted. For a private CA, add <code>--ca-cert /path/to/ca.pem</code>.</p>
-          </li>
-          <li>
-            <strong>Restart Hostable and refresh this page</strong>
-            <p>Hostable reads <code>opnsense.json</code> at startup. Firmware installation stays disabled by default.</p>
-          </li>
-        </ol>
-      </div>
     {:else if !error}
       <p class="muted" role="status">Checking firewall connection…</p>
     {/if}
@@ -128,7 +142,7 @@
 {/if}
 
 <style>
-  header, .summary, .row, .actions {
+  header, .summary, .actions {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -144,7 +158,7 @@
     color: var(--muted);
     font-size: 13px;
   }
-  h2, .connection { overflow-wrap: anywhere; }
+  h2 { overflow-wrap: anywhere; }
   .metrics {
     display: grid;
     grid-template-columns: repeat(auto-fit,minmax(min(175px,100%),1fr));
@@ -167,28 +181,4 @@
   .warn { color: var(--warn); }
   .good { color: var(--accent); }
   table { margin-top: 12px; white-space: nowrap; }
-  .connection ol { margin: 20px 0 0; padding: 0; list-style: none; counter-reset: step; }
-  .connection li {
-    position: relative;
-    padding: 16px 0 0 40px;
-    border-top: 1px solid var(--line);
-    margin-top: 16px;
-    counter-increment: step;
-  }
-  .connection li::before {
-    content: counter(step);
-    position: absolute;
-    top: 16px;
-    left: 0;
-    display: grid;
-    place-items: center;
-    border-radius: 50%;
-    width: 26px;
-    height: 26px;
-    background: var(--raised);
-    color: var(--accent);
-    font-weight: 600;
-    font-size: 13px;
-  }
-  .connection p { color: var(--muted); margin: 5px 0 0; max-width: 76ch; }
 </style>

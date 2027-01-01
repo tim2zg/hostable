@@ -1,5 +1,6 @@
-"""Exercise the packaged manager against a loopback HTTPS appliance. No production credentials."""
+"""Exercise a packaged manager against disposable HTTPS appliances on this runner only."""
 import base64
+import ipaddress
 import json
 import os
 import secrets
@@ -19,6 +20,9 @@ BINARY = Path(sys.argv[1]).resolve()
 HELPER = ROOT / 'scripts/connect-opnsense.py'
 KEY, SECRET = secrets.token_urlsafe(24), secrets.token_urlsafe(48) + '=='
 AUTH = "Basic " + base64.b64encode(f"{KEY}:{SECRET}".encode()).decode()
+NEW_KEY, NEW_SECRET = secrets.token_urlsafe(24), secrets.token_urlsafe(48) + "+/="
+NEW_AUTH = "Basic " + base64.b64encode(f"{NEW_KEY}:{NEW_SECRET}".encode()).decode()
+PRIVATE_VALUES = (KEY, SECRET, AUTH, NEW_KEY, NEW_SECRET, NEW_AUTH)
 state = dict(busy=False, progress="done", installs=0, available="update", target="26.1.1",
              denied=False, missing=False, checks=0, redirected=False)
 
@@ -36,16 +40,21 @@ class Appliance(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def serve(self):
-        if self.headers.get('Authorization') != AUTH or state['denied']:
-            return self.respond(403, {"error": SECRET})
         path = self.path.removeprefix('/api/')
-        if path == 'core/firmware/status' and state['redirected']:
+        if path == 'invalid':
+            state['followed'] = True
+            return self.respond(404, {})
+        if self.headers.get('Authorization') != state.get('auth', AUTH) or state['denied']:
+            return self.respond(403, {"error": SECRET})
+        if state.get('redirect_all') or (path == 'core/firmware/status' and state['redirected']):
             self.send_response(302)
             self.send_header('Location', '/api/invalid')
             self.end_headers()
             return
-        if path == 'invalid':
-            state['followed'] = True
+        if state.get('bad_shape'):
+            return self.respond(200, {"unrelated": SECRET})
+        if path == 'core/firmware/running' and state.get('running_denied'):
+            return self.respond(403, {"error": SECRET})
         if path == 'diagnostics/system/system_resources' and state['missing']:
             return self.respond(403, {"error": SECRET})
         if self.command == 'POST':
@@ -88,7 +97,7 @@ def request(path, expected=200, payload=None, auth=True):
     res = conn.getresponse()
     body = res.read().decode()
     conn.close()
-    assert SECRET not in body and KEY not in body, "Unexpected credential exposure"
+    assert not any(value in body for value in PRIVATE_VALUES), "Unexpected credential exposure"
     assert res.status == expected, (path, res.status, expected)
     return json.loads(body) if expected == 200 else None
 
@@ -188,25 +197,145 @@ def exercise(url):
     print("PASS: major upgrade exclusion, stale plan, single submission, busy, reboot and completion")
 
 
+def exercise_setup(url):
+    save = "opnsense/connection"
+    test = save + "/test"
+    dashboard, firmware = "opnsense/dashboard", "opnsense/firmware"
+    check, install = firmware + "/check", firmware + "/install"
+    config = Path("opnsense.json")
+    config.unlink(missing_ok=True)
+    state.update(auth=AUTH, missing=False, denied=False, busy=False, redirected=False,
+                 followed=False, available="update", installs=0, checks=0, unexpected_write=False)
+    draft = dict(url=url, key=KEY, secret=SECRET, ca_pem=Path("ca.pem").read_text(), replace=False)
+    with manager():
+        assert not request(dashboard)["configured"]
+        for route in (test, save):
+            request(route, 401, draft, auth=False)
+        for bad in (
+            {"url": url.replace("https:", "http:")}, {"url": url + "/api"},
+            {"url": url + "?next=x"}, {"url": url.replace("//", "//user@")},
+            {"url": "https://127.0.0.1"}, {"url": "https://[::1]"},
+            {"url": "https://192.0.2.1"}, {"url": "https://[::ffff:127.0.0.1]"},
+            {"ca_cert": "ca.pem"}, {"ca_pem": "not a certificate"},
+            {"ca_pem": draft["ca_pem"] + Path("server.key").read_text()},
+            {"key": "invalid:key"}, {"secret": ""},
+        ):
+            request(test, 400, draft | bad)
+        request(save, 409, draft | {"replace": True})
+        request(test, 502, {k: v for k, v in draft.items() if k != "ca_pem"})
+        request(save, 502, draft | {"secret": NEW_SECRET})
+        state["redirect_all"] = True
+        request(test, 502, draft)
+        assert not state["followed"]
+        state.update(redirect_all=False, bad_shape=True)
+        request(save, 502, draft)
+        state.update(bad_shape=False, missing=True)
+        preview = request(test, payload=draft)
+        assert preview["configured"] and preview["missing"] == ["memory"]
+        assert not preview["allow_updates"]
+        assert not config.exists() and not request(dashboard)["configured"]
+
+        # The actual save rechecks the destination. A successful preview cannot authorize
+        # a credential that was revoked in the meantime.
+        state.update(missing=False, denied=True)
+        request(save, 502, draft)
+        assert not config.exists()
+        state["denied"] = False
+        connected = request(save, payload=draft)
+        assert connected["configured"] and not connected["missing"] and not connected["allow_updates"]
+        assert config.stat().st_mode & 0o777 == 0o600
+        original = config.read_bytes()
+        assert request(dashboard)["name"] == "edge.test"
+        assert not request(firmware)["allow_updates"]
+        request(install, 403, {"confirmation": "UPDATE", "review": "fake"})
+        request(save, 409, draft)
+        replace = draft | {"replace": True, "allow_updates": True}
+        request(save, 400, {k: v for k, v in replace.items() if k != "secret"})
+        request(save, 502, replace | {"secret": NEW_SECRET})
+        state["redirected"] = True
+        request(save, 502, replace)
+        assert not state["followed"]
+        state.update(redirected=False, running_denied=True)
+        request(save, 502, replace)
+        state.update(running_denied=False, busy=True)
+        request(save, 409, replace)
+        state["busy"] = False
+        assert config.read_bytes() == original
+        assert not request(firmware)["allow_updates"]
+        assert request(save, payload=replace)["allow_updates"]
+        assert state["checks"] == state["installs"] == 0 and not state["unexpected_write"]
+
+        review = request(check, payload={})["review"]
+        assert review
+        state["auth"] = NEW_AUTH
+        rotated = replace | {"key": NEW_KEY, "secret": NEW_SECRET}
+        request(save, payload=rotated)
+        assert request(firmware)["review"] is None
+        request(install, 409, {"confirmation": "UPDATE", "review": review})
+        assert config.stat().st_mode & 0o777 == 0o600
+        assert state["checks"] == 1 and state["installs"] == 0
+
+    # The new credentials and public CA must survive a fresh process.
+    with manager():
+        assert request(dashboard)["name"] == "edge.test"
+        assert request(firmware)["allow_updates"]
+        review = request(check, payload={})["review"]
+        request(install, payload={"confirmation": "UPDATE", "review": review})
+        request(save, 409, rotated | {"allow_updates": False})
+        assert state["installs"] == 1 and not state["unexpected_write"]
+    log = Path("service.log").read_text()
+    assert not any(value in log for value in PRIVATE_VALUES)
+    print("PASS: UI connection validation, private persistence, hot reload, rotation, restart and firmware guards")
+
+
+def runner_ip():
+    # UI connections must be private LAN addresses. Use only an interface assigned to
+    # this runner (e.g. its Docker bridge), never an external OPNsense instance.
+    networks = [ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    for address in subprocess.check_output(["hostname", "-I"], text=True).split():
+        ip = ipaddress.ip_address(address)
+        if any(ip in network for network in networks):
+            return str(ip)
+    raise RuntimeError("The OPNsense setup fixture needs an RFC1918 interface on this runner.")
+
+
+class LocalServer(ThreadingHTTPServer):
+    def verify_request(self, request, client_address):
+        return client_address[0] == self.server_address[0]
+
+    def process_request_thread(self, request, client_address):
+        # Check the source address before accepting a TLS handshake. The untrusted-CA
+        # test intentionally aborts its handshake before making an HTTP request.
+        request.settimeout(10)
+        try:
+            stream = self.tls.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, ConnectionError, TimeoutError):
+            request.close()
+            return
+        with stream:
+            super().process_request_thread(stream, client_address)
+
+
 with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
+    private_ip = runner_ip()
     Path("key.txt").write_text(f"key={KEY}\nsecret={SECRET}\n")
     subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
         "-keyout","ca.key","-out","ca.pem","-subj","/CN=Fixture CA",
         "-addext","basicConstraints=critical,CA:TRUE"], check=True, stderr=subprocess.DEVNULL)
     subprocess.run(["openssl","req","-newkey","rsa:2048","-nodes","-keyout","server.key",
         "-out","server.csr","-subj","/CN=localhost"],check=True,stderr=subprocess.DEVNULL)
-    Path("extensions").write_text("subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+    Path("extensions").write_text(f"subjectAltName=IP:127.0.0.1,IP:{private_ip}\nbasicConstraints=CA:FALSE\n")
     subprocess.run(["openssl","x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key",
         "-CAcreateserial","-days","1","-out","server.crt","-extfile","extensions"],
         check=True,stderr=subprocess.DEVNULL)
-    server=ThreadingHTTPServer(("127.0.0.1",0),Appliance)
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain("server.crt","server.key")
-    server.socket=ctx.wrap_socket(server.socket,server_side=True)
-    threading.Thread(target=server.serve_forever,daemon=True).start()
-    try:
-        exercise(f"https://127.0.0.1:{server.server_port}")
-    finally:
-        server.shutdown()
-        server.server_close()
+    for ip, run in [("127.0.0.1", exercise), (private_ip, exercise_setup)]:
+        with LocalServer((ip, 0), Appliance) as server:
+            server.tls = ctx
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                run(f"https://{ip}:{server.server_port}")
+            finally:
+                server.shutdown()

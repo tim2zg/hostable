@@ -46,6 +46,8 @@ jobs:
       - run: cargo test --locked --manifest-path backend/Cargo.toml
       - run: cargo build --locked --manifest-path backend/Cargo.toml
       - run: python3 -m unittest discover -s tests -v
+      - name: Test firewall setup and firmware controls against a disposable HTTPS appliance
+        run: python3 tests/opnsense-api.py backend/target/debug/backend
       - run: bash -n install.sh install_in_lxc.sh scripts/backup-manager.sh scripts/restore-manager.sh
       - run: python3 -m py_compile scripts/update_manager.py
       - run: ansible-playbook --syntax-check -i localhost, ansible/playbooks/database.yml && ansible-playbook --syntax-check -i localhost, ansible/playbooks/certificate.yml && ansible-playbook --syntax-check -i localhost, ansible/playbooks/deploy_lxc.yml

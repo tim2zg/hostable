@@ -20,7 +20,7 @@ Use the [Omada setup guide](docs/OMADA.md) to enable one-click controller update
 
 ## Connect OPNsense
 
-The [OPNsense setup guide](docs/OPNSENSE.md) covers the firewall dashboard, gateway health and manually confirmed firmware updates in **Updates**.
+Open **OPNsense** over HTTPS, enter the firewall address and import the API key file. Choose **Test connection** and then **Save connection**. The [setup guide](docs/OPNSENSE.md) covers permissions, private certificates, gateway health and optional firmware installation.
 
 ## Try Hostable with SecureWeb
 

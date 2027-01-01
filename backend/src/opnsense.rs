@@ -1,4 +1,5 @@
-//! One explicitly configured appliance. No API accepts a destination, path or credential.
+//! One firewall, with private, verified HTTPS configuration from the administrator UI.
+mod connection;
 use crate::{AppState, RequireAuth, runtime};
 use axum::{
     Extension, Json, Router,
@@ -6,14 +7,14 @@ use axum::{
     routing::{get, post},
 };
 use reqwest::{Client, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 type Error = (StatusCode, &'static str);
 type Reply = Result<Json<Value>, Error>;
@@ -37,13 +38,18 @@ const DISABLED: Error = (
     "OPNsense installation is disabled on this manager.",
 );
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     url: String,
     key: String,
     secret: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ca_cert: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_pem: Option<String>,
+    #[serde(default)]
+    lan_only: bool,
     #[serde(default)]
     allow_updates: bool,
 }
@@ -68,31 +74,38 @@ struct Firmware {
 }
 
 struct Integration {
-    appliance: Result<Option<Appliance>, &'static str>,
+    appliance: RwLock<Result<Option<Arc<Appliance>>, &'static str>>,
+    setup: Mutex<()>,
     firmware: Mutex<Firmware>,
 }
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/dashboard", get(dashboard))
+        .route("/connection/test", post(connection::test))
+        .route("/connection", post(connection::save))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .route("/firmware", get(firmware))
         .route("/firmware/check", post(check))
         .route("/firmware/install", post(install))
         .layer(Extension(Arc::new(Integration {
-            appliance: Appliance::load(),
+            appliance: RwLock::new(Appliance::load().map(|api| api.map(Arc::new))),
+            setup: Mutex::default(),
             firmware: Mutex::default(),
         })))
 }
 
 impl Integration {
-    fn configured(&self) -> Result<Option<&Appliance>, Error> {
+    async fn configured(&self) -> Result<Option<Arc<Appliance>>, Error> {
         self.appliance
-            .as_ref()
-            .map(Option::as_ref)
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, *e))
+            .read()
+            .await
+            .clone()
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
     }
-    fn required(&self) -> Result<&Appliance, Error> {
-        self.configured()?
+    async fn required(&self) -> Result<Arc<Appliance>, Error> {
+        self.configured()
+            .await?
             .ok_or((StatusCode::CONFLICT, "Connect OPNsense first."))
     }
 }
@@ -107,6 +120,10 @@ impl Appliance {
         };
         let config: Config =
             serde_json::from_slice(&bytes).map_err(|_| "Check the format of opnsense.json.")?;
+        Self::build(config).map(Some)
+    }
+
+    fn build(config: Config) -> Result<Self, &'static str> {
         let origin = Url::parse(&config.url).map_err(|_| "Invalid OPNsense URL.")?;
         if origin.scheme() != "https"
             || origin.host_str().is_none()
@@ -115,6 +132,7 @@ impl Appliance {
             || origin.query().is_some()
             || origin.fragment().is_some()
             || origin.path() != "/"
+            || origin.port() == Some(0)
         {
             return Err(
                 "OPNsense needs an HTTPS origin without credentials, path, query or fragment.",
@@ -133,6 +151,13 @@ impl Appliance {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12));
+        if config.lan_only {
+            connection::check_origin(&origin, &config.url)?;
+            builder = builder.dns_resolver(Arc::new(connection::LanResolver));
+        }
+        if let Some(pem) = &config.ca_pem {
+            builder = builder.add_root_certificate(connection::certificate(pem)?);
+        }
         if let Some(path) = &config.ca_cert {
             let pem = fs::read(path).map_err(|_| "Cannot read the OPNsense CA certificate.")?;
             builder = builder.add_root_certificate(
@@ -143,11 +168,11 @@ impl Appliance {
         let http = builder
             .build()
             .map_err(|_| "Cannot initialize the OPNsense HTTPS client.")?;
-        Ok(Some(Self {
+        Ok(Self {
             origin,
             config,
             http,
-        }))
+        })
     }
 
     async fn request(&self, path: &'static str, write: bool) -> Result<Value, Error> {
@@ -211,9 +236,13 @@ fn field(value: &Value) -> Option<String> {
 }
 
 async fn dashboard(_: RequireAuth, Extension(service): Shared) -> Reply {
-    let Some(api) = service.configured()? else {
+    let Some(api) = service.configured().await? else {
         return Ok(Json(json!({"configured":false})));
     };
+    readings(&api, false).await
+}
+
+async fn readings(api: &Appliance, verify: bool) -> Reply {
     let (info, time, resources, gateways, firmware) = tokio::join!(
         api.request("diagnostics/system/system_information", false),
         api.request("diagnostics/system/system_time", false),
@@ -221,6 +250,39 @@ async fn dashboard(_: RequireAuth, Extension(service): Shared) -> Reply {
         api.request("routes/gateway/status", false),
         api.request(STATUS, false)
     );
+    // During setup, verify a firewall-specific response. Never return an upstream error body.
+    if verify {
+        let valid_system = info
+            .as_ref()
+            .ok()
+            .and_then(|v| v["name"].as_str())
+            .is_some_and(|n| !n.trim().is_empty());
+        let valid_version = firmware
+            .as_ref()
+            .ok()
+            .and_then(|v| v["product"]["product_version"].as_str())
+            .is_some_and(|v| !v.is_empty());
+        if !valid_system && !valid_version {
+            if let (Err(error), Err(_)) = (&info, &firmware) {
+                return Err(*error);
+            }
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "No OPNsense system name or firmware version. Check dashboard privileges and the firewall URL.",
+            ));
+        }
+        if api.config.allow_updates {
+            if !valid_version {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "Firmware status is unavailable. Check firmware access or disable installation.",
+                ));
+            }
+            if api.busy().await? {
+                return Err(BUSY);
+            }
+        }
+    }
     let mut missing = Vec::new();
     let mut section = |name: &'static str, response: Result<Value, Error>, key: &str| match response
     {
@@ -248,6 +310,7 @@ async fn dashboard(_: RequireAuth, Extension(service): Shared) -> Reply {
     })).collect();
     Ok(Json(json!({
         "configured":true,"origin":api.origin.as_str(),"name":field(&system["name"]),
+        "allow_updates":api.config.allow_updates,
         "version":field(&fw["product"]["product_version"]).or_else(||field(&system["versions"][0])),
         "uptime":field(&clock["uptime"]),"load":field(&clock["loadavg"]),
         "used":field(&ram["memory"]["used"]),"total":field(&ram["memory"]["total"]),
@@ -320,10 +383,10 @@ fn present(api: &Appliance, op: &Firmware, details: Value, phase: &str) -> Json<
 }
 
 async fn firmware(_: RequireAuth, Extension(service): Shared) -> Reply {
-    let Some(api) = service.configured()? else {
+    let mut op = service.firmware.try_lock().map_err(|_| BUSY)?;
+    let Some(api) = service.configured().await? else {
         return Ok(Json(json!({"configured":false})));
     };
-    let mut op = service.firmware.try_lock().map_err(|_| BUSY)?;
     let busy = api.busy().await?;
     if busy || op.submitted.is_some() {
         op.review = None;
@@ -351,18 +414,18 @@ async fn firmware(_: RequireAuth, Extension(service): Shared) -> Reply {
         if matches!(phase, "finished" | "unknown") {
             op.submitted = None;
         }
-        return Ok(present(api, &op, Value::Null, phase));
+        return Ok(present(&api, &op, Value::Null, phase));
     }
     let details = snapshot(&api.request(STATUS, false).await?)?;
     if op.review.as_ref().is_some_and(|r| r.snapshot != details) {
         op.review = None;
     }
-    Ok(present(api, &op, details, "idle"))
+    Ok(present(&api, &op, details, "idle"))
 }
 
 async fn check(_: RequireAuth, Extension(service): Shared) -> Reply {
-    let api = service.required()?;
     let mut op = service.firmware.try_lock().map_err(|_| BUSY)?;
+    let api = service.required().await?;
     if op.submitted.is_some() || api.busy().await? {
         return Err(BUSY);
     }
@@ -377,7 +440,7 @@ async fn check(_: RequireAuth, Extension(service): Shared) -> Reply {
             snapshot: details.clone(),
         });
     }
-    Ok(present(api, &op, details, "idle"))
+    Ok(present(&api, &op, details, "idle"))
 }
 
 #[derive(Deserialize)]
@@ -392,14 +455,14 @@ async fn install(
     Extension(service): Shared,
     Json(approval): Json<Approval>,
 ) -> Reply {
-    let api = service.required()?;
+    let mut op = service.firmware.try_lock().map_err(|_| BUSY)?;
+    let api = service.required().await?;
     if !api.config.allow_updates {
         return Err(DISABLED);
     }
     if approval.confirmation != "UPDATE" {
         return Err((StatusCode::BAD_REQUEST, "Type UPDATE to confirm."));
     }
-    let mut op = service.firmware.try_lock().map_err(|_| BUSY)?;
     if op.submitted.is_some() {
         return Err(BUSY);
     }
@@ -435,5 +498,5 @@ async fn install(
             "OPNsense did not accept the firmware update.",
         ));
     }
-    Ok(present(api, &op, Value::Null, "starting"))
+    Ok(present(&api, &op, Value::Null, "starting"))
 }
