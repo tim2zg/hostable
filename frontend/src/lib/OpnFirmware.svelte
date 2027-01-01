@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte';
 
   type Package={name:string,old:string,new:string,reason:string};
-  type Result={configured:boolean,origin:string,allow_updates:boolean,phase:string,checked_at:number,
+  type Result={configured:boolean,origin:string,allow_http?:boolean,allow_updates:boolean,phase:string,checked_at:number,
     review:string|null,details:{state:string,version:string,target:string,reboot:boolean|null,
       download:string,packages:Package[]}|null};
   const phases:Record<string,string>={
@@ -18,10 +18,11 @@
   const labels:Record<string,string>={none:'No updates reported',update:'Updates available',upgrade:'Major upgrade available',unchecked:'Check for updates to get a current result'};
   let state:Result|undefined, busy=false, error='', review='', typed='', submitted=false;
   $: details=state?.details;
-  $: tracking=['starting','running','reboot'].includes(state?.phase||'') || submitted;
+  $: unencrypted=state?.allow_http || state?.origin?.startsWith('http://');
+  $: tracking=!unencrypted && (['starting','running','reboot'].includes(state?.phase||'') || submitted);
   function clearReview(){review='';typed='';}
   async function request(action=''){
-    if(busy)return;
+    if(busy || (action && unencrypted))return;
     busy=true;error='';
     if(action==='install')submitted=true;
     const path='/opnsense/firmware';
@@ -51,6 +52,9 @@
   {#if state?.configured===false}
     <p class="muted">Connect a firewall to see its installed version, available packages and reboot requirements.</p>
     <a class="setup" href="#opnsense">Set up OPNsense <Icon name="arrow" size={14} /></a>
+  {:else if unencrypted}
+    <p class="warn">HTTP monitoring only. Firmware checks and installations require HTTPS.</p>
+    <a href="#opnsense">Replace the firewall connection <Icon name="arrow" size={14} /></a>
   {:else if state?.configured}
     <a href={state.origin+'ui/core/firmware'} target="_blank" rel="noreferrer">{state.origin} ↗</a>
     {#if state.phase!=='idle'}<p role="status">{phases[state.phase]}</p>{/if}

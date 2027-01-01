@@ -6,6 +6,7 @@
 
   export let replace: boolean;
   export let origin: string;
+  export let httpOrigin: string;
   export let submitting = false;
   export let onConnected: (value: Snapshot) => void;
   export let onCancel: () => void;
@@ -14,6 +15,17 @@
     (location.protocol === 'http:' && ['127.0.0.1','localhost','[::1]'].includes(location.hostname));
   const limit = 32768;
   let url = origin;
+  let acknowledged = false;
+  $: http = httpOrigin.startsWith('http://') && url.trim().replace(/\/$/, '') === httpOrigin;
+  function changeAddress(value: string) {
+    invalidate();
+    acknowledged = false;
+    url = value;
+    if (value.trim().replace(/\/$/, '') === httpOrigin && httpOrigin) {
+      certificate = '';
+      allowUpdates = false;
+    }
+  }
   let key = '', secret = '', certificate = '';
   let allowUpdates = false, confirmed = false, imported = false;
   let error = '', checking = false, saving = false;
@@ -107,9 +119,13 @@
 
   async function submit(save: boolean) {
     if (!secure || submitting || (save && (!tested || (replace && !confirmed)))) return;
-    const address = firewallURL(url.trim());
-    const ca = certificate.trim();
+    const address = http ? httpOrigin : firewallURL(url.trim());
+    const ca = http ? '' : certificate.trim();
     invalidate();
+    if (http && !acknowledged) {
+      error = 'Acknowledge the risks of unencrypted HTTP before testing.';
+      return;
+    }
     if (!address) {
       error = 'Enter the firewall’s HTTPS address and optional port without a path, credentials or query.';
       return;
@@ -131,7 +147,8 @@
         key: key.trim(),
         secret: secret.trim(),
         ...(ca ? { ca_pem: ca } : {}),
-        allow_updates: allowUpdates,
+        ...(http ? { allow_http: true } : {}),
+        allow_updates: !http && allowUpdates,
         replace
       });
       if (disposed) return;
@@ -174,8 +191,23 @@
         <fieldset disabled={submitting}>
           <label for="opn-url">Firewall URL</label>
           <input id="opn-url" type="url" placeholder="https://firewall.lan" spellcheck="false"
-            autocapitalize="none" bind:value={url} on:input={invalidate} maxlength="2048" required aria-describedby="opn-url-help"/>
-          <p id="opn-url-help">Use a private IP or LAN hostname that matches the firewall certificate.</p>
+            autocapitalize="none" value={url} on:input={e => changeAddress(e.currentTarget.value)} maxlength="2048" required aria-describedby="opn-url-help"/>
+          {#if http}
+            <div class="notice risk">
+              <strong>Unencrypted HTTP · Monitoring only</strong>
+              <p id="opn-url-help" role="alert">Anyone who intercepts LAN traffic between Hostable and this firewall can read the API key, secret and monitoring data. Use a dedicated read-only API key. Firmware checks and installation require HTTPS.</p>
+              <label>
+                <input type="checkbox" bind:checked={acknowledged} on:change={invalidate}/>
+                I accept the risk of unencrypted HTTP for this firewall
+              </label>
+              <button type="button" on:click={() => changeAddress(httpOrigin.replace('http:', 'https:'))}>Use HTTPS</button>
+            </div>
+          {:else}
+            <p id="opn-url-help">Use HTTPS with a private IP or LAN hostname that matches the firewall certificate.</p>
+            {#if httpOrigin}
+              <button class="http-option" type="button" on:click={() => changeAddress(httpOrigin)}>Use {httpOrigin} for monitoring only</button>
+            {/if}
+          {/if}
 
           <div class="row">
             <h3>API credentials</h3>
@@ -197,10 +229,11 @@
           <details class="help">
             <summary>How to get an API key</summary>
             <p>In OPNsense, go to <strong>System → Access → Users</strong>. Edit a dedicated user and add an API key under <strong>API keys</strong>. Save the one-time download and import it above.</p>
-            <p>Grant dashboard, gateway and firmware access only as needed.
+            <p>Grant only the permissions required for the views you use.
               <a href="https://docs.opnsense.org/development/how-tos/api.html" target="_blank" rel="noreferrer">OPNsense API guide ↗</a></p>
           </details>
 
+          {#if !http}
           <details class="ca">
             <summary>Private CA certificate <span>{certificate ? 'Added' : 'Optional'}</span></summary>
             <p>For an internal issuer, add its public certificate. Hostable always verifies HTTPS. Never paste a private key.</p>
@@ -223,6 +256,7 @@
             </label>
             <p>{allowUpdates ? 'Each firmware installation requires separate confirmation and may reboot the firewall.' : 'Monitoring only. Hostable cannot install firmware.'}</p>
           </div>
+          {/if}
         </fieldset>
 
         {#if error}<p class="error notice" role="alert">{error}</p>{/if}
@@ -243,11 +277,11 @@
           <p><Icon name="lock" size={14}/> Credentials are saved only on the Hostable manager.</p>
           <div class="buttons">
             {#if replace}<button type="button" disabled={submitting} on:click={onCancel}>Cancel</button>{/if}
-            <button type="submit" class:primary={!tested && !saving} disabled={submitting}>
+            <button type="submit" class:primary={!tested && !saving} disabled={submitting || (http && !acknowledged)}>
               {checking ? 'Testing…' : 'Test connection'}
             </button>
             <button type="button" class:primary={!!tested || saving} on:click={() => submit(true)}
-              disabled={submitting || !tested || (replace && !confirmed)}>
+              disabled={submitting || !tested || (replace && !confirmed) || (http && !acknowledged)}>
               {saving ? 'Saving…' : 'Save connection'}
             </button>
           </div>
@@ -286,6 +320,10 @@
   .success, .result strong { color: var(--accent) }
   .error { color: var(--danger) }
   .warn { color: var(--warn) }
+  .risk { border-color: var(--warn) }
+  .risk strong { color: var(--warn) }
+  .risk label, .risk button, .http-option { margin-top: 10px }
+  .http-option { max-width: 100%; white-space: normal; overflow-wrap: anywhere; font-size: 12px }
   .footer { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 19px; justify-content: space-between; flex-wrap: wrap }
   .footer p { margin: 0; font-size: 12px; display: flex; align-items: center; gap: 7px }
   .buttons { gap: 8px; flex-wrap: wrap }

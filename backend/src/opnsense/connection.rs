@@ -25,9 +25,35 @@ pub(super) struct Draft {
     ca_pem: Option<String>,
     #[serde(default)]
     allow_updates: bool,
+    #[serde(default)]
+    allow_http: bool,
     replace: bool,
 }
 type Input = Result<Json<Draft>, JsonRejection>;
+
+// Compare the raw strings as well as the parsed URL. URL normalization would
+// otherwise accept shorthand IPs, default ports, credentials or path aliases.
+fn valid_http_origin(raw: &str) -> bool {
+    raw.strip_prefix("http://")
+        .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+        .is_some_and(|ip| ip.is_private() && raw == format!("http://{ip}"))
+}
+
+pub(super) fn http_origin() -> Option<String> {
+    std::env::var("HOSTABLE_OPNSENSE_HTTP_ORIGIN")
+        .ok()
+        .filter(|raw| valid_http_origin(raw))
+}
+
+pub(super) fn http_allowed(config: &Config, origin: &Url) -> bool {
+    config.allow_http
+        && config.lan_only
+        && !config.allow_updates
+        && config.ca_cert.is_none()
+        && config.ca_pem.is_none()
+        && http_origin().as_deref() == Some(config.url.as_str())
+        && origin.as_str() == format!("{}/", config.url)
+}
 
 fn private(ip: IpAddr) -> bool {
     match ip {
@@ -51,7 +77,7 @@ const DNS_TIMEOUT: &str =
     "The DNS lookup timed out. Check whether Hostable can reach its LAN DNS server.";
 const UNTRUSTED: &str = "The firewall answered, but Hostable does not trust its certificate issuer. Add the verified public issuer PEM under Private CA certificate. For a self-signed certificate, verify its fingerprint before trusting it.";
 const NAME_MISMATCH: &str = "The firewall certificate does not match the URL. Use a LAN hostname or IP listed in the certificate's Subject Alternative Names, or reissue the Web GUI certificate.";
-const TIMEOUT: &str = "The OPNsense request timed out. Check the route from Hostable to the Web GUI, its HTTPS port and the firewall rules for this manager.";
+const TIMEOUT: &str = "The OPNsense request timed out. Check the route from Hostable to the Web GUI, its port and the firewall rules for this manager.";
 
 // Only static messages reach the browser. A raw TLS or HTTP error can contain
 // private certificate details, request URLs or other transport metadata.
@@ -86,10 +112,10 @@ fn diagnostic(mut cause: &(dyn StdError + 'static)) -> Option<&'static str> {
         if let Some(err) = cause.downcast_ref::<io::Error>() {
             return match err.kind() {
                 ErrorKind::ConnectionRefused => Some(
-                    "The destination refused the connection. Check the OPNsense Web GUI HTTPS port and listening interfaces.",
+                    "The destination refused the connection. Check the OPNsense Web GUI port and listening interfaces.",
                 ),
                 ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof => Some(
-                    "The server closed the connection. Check the HTTPS port and whether a proxy is interrupting traffic.",
+                    "The server closed the connection. Check the Web GUI port and whether a proxy is interrupting traffic.",
                 ),
                 ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => Some(
                     "The manager has no working route to the firewall. Check its gateway, VLAN and routing to the management network.",
@@ -112,7 +138,7 @@ pub(super) fn transport_error(error: reqwest::Error) -> Error {
         TIMEOUT
     } else {
         diagnostic(&error).unwrap_or(if error.is_connect() {
-            "Hostable could not establish an HTTPS connection. Check the firewall Web GUI address, port and management network."
+            "Hostable could not establish a connection. Check the firewall Web GUI address, port and management network."
         } else {
             "The OPNsense response was interrupted. Check the Web GUI service and the network connection."
         })
@@ -195,6 +221,9 @@ fn candidate(draft: Draft) -> Result<Appliance, Error> {
             return Err(BAD_INPUT);
         }
     }
+    if draft.allow_http && draft.ca_pem.is_some() {
+        return Err((StatusCode::BAD_REQUEST, "A CA certificate requires HTTPS."));
+    }
     let config = Config {
         url: draft.url,
         key: draft.key,
@@ -203,6 +232,7 @@ fn candidate(draft: Draft) -> Result<Appliance, Error> {
         ca_pem: draft.ca_pem.filter(|c| !c.trim().is_empty()),
         lan_only: true,
         allow_updates: draft.allow_updates,
+        allow_http: draft.allow_http,
     };
     Appliance::build(config).map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
@@ -290,6 +320,32 @@ mod tests {
                 .unwrap()
                 .contains("private certificate details")
         );
+    }
+
+    #[test]
+    fn http_pin_requires_one_canonical_private_ipv4_address() {
+        for value in [
+            "http://192.168.2.3",
+            "http://172.16.0.2",
+            "http://10.20.30.40",
+        ] {
+            assert!(valid_http_origin(value));
+        }
+        for value in [
+            "http://192.168.2.3/",
+            "http://192.168.2.3:80",
+            "http://192.168.2.3:81",
+            "http://fw.lan",
+            "http://172.32.1.2",
+            "http://127.0.0.1",
+            "http://169.254.169.254",
+            "http://[fd00::1]",
+            "http://10.1",
+            "https://192.168.2.3",
+            "http://user@192.168.2.3",
+        ] {
+            assert!(!valid_http_origin(value));
+        }
     }
 
     #[test]

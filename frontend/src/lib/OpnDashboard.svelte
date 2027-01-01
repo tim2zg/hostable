@@ -17,7 +17,7 @@
     {id:'services', label:'Services', icon:'server'}
   ];
   type Gateway={name:string,address:string,state:string,delay:string,loss:string};
-  export type Snapshot={configured:boolean,allow_updates?:boolean,origin:string,name:string,version:string,at:number,
+  export type Snapshot={configured:boolean,allow_updates?:boolean,http_origin?:string|null,allow_http?:boolean,origin:string,name:string,version:string,at:number,
     firmware:string,uptime:string,load:string,used:string,total:string,gateways:Gateway[],missing:string[]};
 </script>
 
@@ -56,7 +56,8 @@
   $: memory=data && Number(data.total)>0 && data.used!=null && isFinite(Number(data.used))
     ? Math.round(100*Number(data.used)/Number(data.total)) : null;
   $: online=(data?.gateways||[]).filter(healthy).length;
-  $: available=['update','upgrade'].includes(data?.firmware||'');
+  $: unencrypted=data?.allow_http || data?.origin?.startsWith('http://');
+  $: available=!unencrypted && ['update','upgrade'].includes(data?.firmware||'');
   const controller = new AbortController();
   async function refresh(){
     if(busy || editing || submitting)return;
@@ -90,7 +91,8 @@
       {:else if data}
         <span>{data.name||'Firewall'} · {data.version||'Version unavailable'}</span>
         {#if data.gateways.length}<span class:warn={online<data.gateways.length}>{online}/{data.gateways.length} gateways online</span>{/if}
-        {#if available}<a href="#workloads/opnsense">Review firmware →</a>{/if}
+        {#if unencrypted}<span class="warn">Unencrypted HTTP</span>
+        {:else if available}<a href="#workloads/opnsense">Review firmware →</a>{/if}
       {/if}
     </div>
   {:else if data?.configured === false}
@@ -105,7 +107,7 @@
       <div><h1>OPNsense</h1><p class="muted">{data?.configured ? data.name || data.origin : "Network health, devices and firewall policies"}</p></div>
       {#if !editing}
         <div class="actions">
-          <a href="#workloads/opnsense">Firmware updates →</a>
+          {#if !unencrypted}<a href="#workloads/opnsense">Firmware updates →</a>{/if}
           {#if data?.configured || (error && !data)}
             <button disabled={busy} on:click={()=>{ editing=true; saved=false; }}>
               <Icon name="settings" size={15}/>Replace connection
@@ -115,7 +117,7 @@
             <button class="secondary" disabled={busy || submitting} on:click={refresh}>
               <Icon name="refresh" size={15}/>{busy?'Refreshing…':'Refresh'}
             </button>
-          {:else}
+          {:else if !unencrypted}
             <a class="secondary" href={data.origin} target="_blank" rel="noreferrer">Open OPNsense <Icon name="external" size={14}/></a>
           {/if}
         </div>
@@ -126,7 +128,7 @@
       {#await import('./OpnConnection.svelte')}
         <p class="muted" role="status">Opening connection settings…</p>
       {:then form}
-        <svelte:component this={form.default} replace={editing} origin={data?.origin || ''}
+        <svelte:component this={form.default} replace={editing} origin={data?.origin || ''} httpOrigin={data?.http_origin || ''}
           bind:submitting onConnected={connected} onCancel={()=>editing=false}/>
       {:catch}
         <p class="error" role="alert">Could not load setup. Reload Hostable and try again.</p>
@@ -143,6 +145,7 @@
       </details>
     {:else if data?.configured}
       {#if saved}<p class="good" role="status"><Icon name="check" /> Firewall connected. Settings saved.</p>{/if}
+      {#if unencrypted}<p class="warn">Unencrypted HTTP · Monitoring only. Replace the connection with HTTPS to enable firmware checks.</p>{/if}
       <nav aria-label="Firewall views">
         {#each views as item}
           <a href={item.id ? '#opnsense/' + item.id : '#opnsense'} aria-current={view === item.id ? 'page' : undefined}>
@@ -170,14 +173,14 @@
             {#if data.allow_updates !== undefined}
               <span class="badge">{data.allow_updates ? 'Manual updates enabled' : 'Monitoring only'}</span>
             {/if}
-            <a href={data.origin} target="_blank" rel="noreferrer">Open OPNsense ↗</a>
+            {#if !unencrypted}<a href={data.origin} target="_blank" rel="noreferrer">Open OPNsense ↗</a>{/if}
           </div>
         </header>
         {#if data.missing.length}<p class="warn">Unavailable — {data.missing.join(', ')}. Check the API account permissions.</p>{/if}
         <div class="metrics">
           <div>Firmware<strong>{data.version||'—'}</strong>
             {#if available}<a href="#workloads/opnsense">Update available</a>
-            {:else if data.firmware==='error'}<span class="warn">Check firmware</span>{/if}
+            {:else if !unencrypted && data.firmware==='error'}<span class="warn">Check firmware</span>{/if}
           </div>
           <div>Uptime<strong>{data.uptime||'—'}</strong></div>
           <div>Load average<strong>{data.load||'—'}</strong>1, 5 and 15 minutes</div>

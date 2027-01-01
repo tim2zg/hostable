@@ -15,6 +15,8 @@ const pem = '-----BEGIN CERTIFICATE-----\nYWJjZA==\n-----END CERTIFICATE-----'
 const setup = '/opnsense/connection'
 const snapshot = {configured:true,name:'edge.test',version:'26.1',origin:url+'/',at:1712345678,
   firmware:'none',gateways:[],missing:[],allow_updates:false}
+const pinned = 'http://192.168.123.77'
+const monitor = {...snapshot,origin:pinned+'/',http_origin:pinned,allow_http:true}
 let mode = 'new'
 await page.addInitScript(()=>localStorage.setItem('hostable_token','fixture'))
 await page.route('**/api/**',async route => {
@@ -23,8 +25,15 @@ await page.route('**/api/**',async route => {
   const json=body => route.fulfill({json:body})
   if (path==='/verify') return json({readOnly:true})
   if (path==='/opnsense/dashboard') {
+    if (mode==='pinned') return json({configured:false,http_origin:pinned})
+    if (mode==='monitor') return json(monitor)
     if (mode === 'broken') return route.fulfill({status:502,body:'OPNsense denied access.'})
     return json(mode==='saved'?snapshot:{configured:false})
+  }
+  if (path==='/opnsense/firmware' && mode==='monitor') return json({...monitor,phase:'idle'})
+  if ((path===setup+'/test'||path===setup) && mode==='pinned') {
+    if (path===setup) mode='monitor'
+    return json(monitor)
   }
   if (path===setup+'/test') {
     if (mode==='denied') return route.fulfill({status:502,body:'OPNsense denied access.'})
@@ -56,6 +65,7 @@ const shot = async name=>{if(process.env.CAPTURE) await page.screenshot({path:pr
 try {
   await page.goto('http://127.0.0.1:4173/#opnsense')
   await see('Connect a firewall')
+  assert.equal(await button('Use '+pinned+' for monitoring only').count(),0)
   await sameWidth()
   await shot('setup-desktop')
   assert.equal(await save.isDisabled(),true)
@@ -143,9 +153,62 @@ try {
   await see('Manual updates enabled')
   assert.deepEqual(posts.at(-1),{path:setup,body:{url,key,secret,allow_updates:true,replace:true}})
   assert.equal(posts.filter(p=>p.path===setup).length,2)
+  mode='pinned'
+  await page.reload()
+  await see('Connect a firewall')
+  const useHttp = button('Use '+pinned+' for monitoring only')
+  const accept = field('I accept the risk of unencrypted HTTP for this firewall')
+  assert.equal(await address.inputValue(),'')
+  await field('Allow firmware installation').check()
+  await page.locator('summary').filter({hasText:'Private CA certificate'}).click()
+  await field('Public CA certificate').fill(pem)
+  await id.fill(key)
+  await credential.fill(secret)
+  const before=posts.length
+  await address.fill(pinned+':8123')
+  await test.click()
+  await see('Enter the firewall')
+  await useHttp.click()
+  await see('Anyone who intercepts LAN traffic')
+  assert.equal(await address.inputValue(),pinned)
+  assert.equal(await field('Allow firmware installation').count(),0)
+  assert.equal(await field('Public CA certificate').count(),0)
+  assert.equal(await test.isDisabled(),true)
+  assert.equal(await accept.isChecked(),false)
+  assert.equal(posts.length,before)
+  await sameWidth()
+  await shot('setup-http')
+  await accept.check()
+  await button('Use HTTPS').click()
+  assert.equal(await address.inputValue(),pinned.replace('http:', 'https:'))
+  assert.equal(await field('Allow firmware installation').isChecked(),false)
+  await useHttp.click()
+  assert.equal(await accept.isChecked(),false)
+  await accept.check()
+  await test.click()
+  await see('Connection verified')
+  const expected={url:pinned,key,secret,allow_http:true,allow_updates:false,replace:false}
+  assert.deepEqual(posts.at(-1),{path:setup+'/test',body:expected})
+  await accept.uncheck()
+  assert.equal(await save.isDisabled(),true)
+  await accept.check()
+  assert.equal(await save.isDisabled(),true)
+  await test.click()
+  await see('Connection verified')
+  await save.click()
+  await see('Firewall connected.')
+  await see('Unencrypted HTTP')
+  assert.deepEqual(posts.at(-1),{path:setup,body:expected})
+  assert.equal(await page.locator('a[href="#workloads/opnsense"]').count(),0)
+  await button('Replace connection').click()
+  assert.equal(await accept.isChecked(),false)
+  await button('Cancel').click()
+  await page.goto('http://127.0.0.1:4173/#workloads/opnsense')
+  await see('Firmware checks and installations require HTTPS')
+  assert.equal(await button('Check OPNsense for updates').count(),0)
   assert.ok(posts.every(p=>p.path===setup || p.path===setup+'/test'))
   await checkPrivacy()
   await sameWidth()
   assert.deepEqual(errors,[])
-  console.log('PASS: firewall setup, credential import, CA validation, test before save, mobile and explicit replacement')
+  console.log('PASS: firewall setup, credential import, CA validation, test before save, mobile, explicit replacement and pinned HTTP monitoring')
 } finally {await browser.close()}

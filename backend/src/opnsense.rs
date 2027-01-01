@@ -1,4 +1,4 @@
-//! One firewall, with private, verified HTTPS configuration from the administrator UI.
+//! Verified HTTPS by default. A pinned private HTTP firewall can provide monitoring only.
 mod connection;
 mod network;
 use crate::{AppState, RequireAuth, runtime};
@@ -53,6 +53,8 @@ struct Config {
     lan_only: bool,
     #[serde(default)]
     allow_updates: bool,
+    #[serde(default)]
+    allow_http: bool,
 }
 
 struct Appliance {
@@ -127,7 +129,14 @@ impl Appliance {
 
     fn build(config: Config) -> Result<Self, &'static str> {
         let origin = Url::parse(&config.url).map_err(|_| "Invalid OPNsense URL.")?;
-        if origin.scheme() != "https"
+        if origin.scheme() == "http" {
+            if !connection::http_allowed(&config, &origin) {
+                return Err(
+                    "Use HTTPS. HTTP monitoring requires the exact manager-approved private origin, explicit consent, no CA and disabled updates.",
+                );
+            }
+        } else if config.allow_http
+            || origin.scheme() != "https"
             || origin.host_str().is_none()
             || !origin.username().is_empty()
             || origin.password().is_some()
@@ -147,13 +156,13 @@ impl Appliance {
             return Err("Check the OPNsense API credentials.");
         }
         let mut builder = Client::builder()
-            .https_only(true)
+            .https_only(!config.allow_http)
             .no_proxy()
             .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12));
-        if config.lan_only {
+        if config.lan_only && !config.allow_http {
             connection::check_origin(&origin, &config.url)?;
             builder = builder.dns_resolver(Arc::new(connection::LanResolver));
         }
@@ -169,7 +178,7 @@ impl Appliance {
         }
         let http = builder
             .build()
-            .map_err(|_| "Cannot initialize the OPNsense HTTPS client.")?;
+            .map_err(|_| "Cannot initialize the OPNsense client.")?;
         Ok(Self {
             origin,
             config,
@@ -178,6 +187,13 @@ impl Appliance {
     }
 
     async fn request(&self, path: &'static str, write: bool) -> Result<Value, Error> {
+        // Recheck the operator pin immediately before sending credentials, including
+        // on pooled connections. All upstream changes require verified HTTPS.
+        if self.origin.scheme() == "http"
+            && (write || !connection::http_allowed(&self.config, &self.origin))
+        {
+            return Err(DISABLED);
+        }
         let url = format!("{}api/{}", self.origin, path);
         let req = if write {
             self.http
@@ -203,7 +219,7 @@ impl Appliance {
             404 | 405 => {
                 return Err((
                     StatusCode::BAD_GATEWAY,
-                    "The HTTPS server answered but the OPNsense API route is unavailable. Check the Web GUI address, port and firewall version.",
+                    "The server answered but the OPNsense API route is unavailable. Check the Web GUI address, port and firewall version.",
                 ));
             }
             401 | 403 => {
@@ -268,7 +284,9 @@ fn field(value: &Value) -> Option<String> {
 
 async fn dashboard(_: RequireAuth, Extension(service): Shared) -> Reply {
     let Some(api) = service.configured().await? else {
-        return Ok(Json(json!({"configured":false})));
+        return Ok(Json(
+            json!({"configured":false,"http_origin":connection::http_origin()}),
+        ));
     };
     readings(&api, false).await
 }
@@ -352,6 +370,7 @@ async fn readings(api: &Appliance, verify: bool) -> Reply {
     Ok(Json(json!({
         "configured":true,"origin":api.origin.as_str(),"name":field(&system["name"]),
         "allow_updates":api.config.allow_updates,
+        "allow_http":api.config.allow_http,"http_origin":connection::http_origin(),
         "version":field(&fw["product"]["product_version"]).or_else(||field(&system["versions"][0])),
         "uptime":field(&clock["uptime"]),"load":field(&clock["loadavg"]),
         "used":field(&ram["memory"]["used"]),"total":field(&ram["memory"]["total"]),
@@ -419,7 +438,7 @@ fn present(api: &Appliance, op: &Firmware, details: Value, phase: &str) -> Json<
     });
     Json(
         json!({"configured":true,"origin":api.origin.as_str(),"allow_updates":api.config.allow_updates,
-        "checked_at":op.checked_at,"phase":phase,"details":details,"review":valid.map(|r|&r.id)}),
+        "allow_http":api.config.allow_http,"checked_at":op.checked_at,"phase":phase,"details":details,"review":valid.map(|r|&r.id)}),
     )
 }
 
@@ -428,6 +447,9 @@ async fn firmware(_: RequireAuth, Extension(service): Shared) -> Reply {
     let Some(api) = service.configured().await? else {
         return Ok(Json(json!({"configured":false})));
     };
+    if api.config.allow_http {
+        return Ok(present(&api, &op, Value::Null, "idle"));
+    }
     let busy = api.busy().await?;
     if busy || op.submitted.is_some() {
         op.review = None;
@@ -467,6 +489,9 @@ async fn firmware(_: RequireAuth, Extension(service): Shared) -> Reply {
 async fn check(_: RequireAuth, Extension(service): Shared) -> Reply {
     let mut op = service.firmware.try_lock().map_err(|_| BUSY)?;
     let api = service.required().await?;
+    if api.config.allow_http {
+        return Err(DISABLED);
+    }
     if op.submitted.is_some() || api.busy().await? {
         return Err(BUSY);
     }
@@ -498,7 +523,7 @@ async fn install(
 ) -> Reply {
     let mut op = service.firmware.try_lock().map_err(|_| BUSY)?;
     let api = service.required().await?;
-    if !api.config.allow_updates {
+    if api.config.allow_http || !api.config.allow_updates {
         return Err(DISABLED);
     }
     if approval.confirmation != "UPDATE" {

@@ -1,4 +1,4 @@
-"""Exercise a packaged manager against disposable HTTPS appliances on this runner only."""
+"""Exercise a packaged manager against disposable firewall appliances on this runner only."""
 import base64
 import ipaddress
 import json
@@ -136,10 +136,11 @@ def request(path, expected=200, payload=None, auth=True, *, message=None):
 
 
 @contextmanager
-def manager():
+def manager(http_origin=""):
     with open("service.log", "ab") as log:
         p = subprocess.Popen([str(BINARY), "start"], stdout=log, stderr=log,
             env=dict(os.environ, HOSTABLE_DATA_DIR=os.getcwd(), PORT='3100', HOSTABLE_BIND='127.0.0.1',
+                     HOSTABLE_OPNSENSE_HTTP_ORIGIN=http_origin,
                      DATABASE_URL=f"sqlite://{os.getcwd()}/test.db?mode=rwc", PROXMOX_NODE="fixture"))
         try:
             for _ in range(80):
@@ -374,6 +375,82 @@ def exercise_setup(url):
     print("PASS: UI connection validation, private persistence, hot reload, rotation, restart and firmware guards")
 
 
+def exercise_http(ip):
+    save, test = "opnsense/connection", "opnsense/connection/test"
+    dash, firmware = "opnsense/dashboard", "opnsense/firmware"
+    config = Path("opnsense.json")
+    config.unlink(missing_ok=True)
+    pin = "http://" + ip
+    draft = dict(url=pin, key=KEY, secret=SECRET, replace=False, allow_http=True)
+    state.update(auth=AUTH, busy=False, installs=0, checks=0, unexpected_write=False, followed=False)
+    with manager():
+        assert request(dash)["http_origin"] is None
+        for route in (save, test):
+            request(route, 400, draft)
+    with manager(pin):
+        assert request(dash)["http_origin"] == pin
+        request(test, 400, {k: v for k, v in draft.items() if k != "allow_http"})
+        for bad in (
+            {"allow_http": False}, {"allow_updates": True}, {"ca_pem": Path("ca.pem").read_text()},
+            {"url": pin + "/"}, {"url": pin + ":80"}, {"url": pin + ":8080"},
+            {"url": pin.replace("http:", "https:")}, {"url": "http://fw.lan"},
+        ):
+            request(save, 400, draft | bad)
+        assert not config.exists()
+
+    # The status and write guards must work even on runners without access to port 80.
+    stored = dict(url=pin, key=KEY, secret=SECRET, allow_http=True, lan_only=True)
+    config.write_text(json.dumps(stored))
+    config.chmod(0o600)
+    with manager(pin):
+        status = request(firmware)
+        assert status["allow_http"] and not status["allow_updates"] and status["review"] is None
+        request(firmware + "/check", 403, {})
+        request(firmware + "/install", 403, {"confirmation": "UPDATE", "review": "fake"})
+    other = "http://172.22.3.8" if pin != "http://172.22.3.8" else "http://192.168.2.3"
+    for changed in ("", other, pin + ":80"):
+        with manager(changed):
+            request(dash, 503)
+            request(firmware + "/check", 503, {})
+    config.unlink()
+    print("PASS: HTTP requires operator pin and explicit consent, rejects CA and firmware changes")
+
+    # Only use the runner's own address and never contact an existing service on this port.
+    class PlainServer(ThreadingHTTPServer):
+        def verify_request(self, request, client_address):
+            return client_address[0] == self.server_address[0]
+
+    try:
+        server = PlainServer((ip, 80), Appliance)
+    except OSError as error:
+        print(f"SKIP: runner cannot bind HTTP fixture on port 80 ({error.errno})")
+        return
+    with server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with manager(pin):
+                state["redirect_all"] = True
+                request(test, 502, draft, message="returned a redirect")
+                assert not state["followed"]
+                state["redirect_all"] = False
+                assert request(test, payload=draft)["allow_http"] and not config.exists()
+                data = request(save, payload=draft)
+                assert data["allow_http"] and data["http_origin"] == pin and not data["allow_updates"]
+                assert json.loads(config.read_text())["allow_http"] and config.stat().st_mode & 0o777 == 0o600
+                request(save, 400, draft | {"allow_http": False, "replace": True})
+            with manager(pin):
+                assert request(dash)["name"] == "edge.test"
+                assert request("opnsense/network/interfaces")["items"][0]["name"] == "LAN"
+                request(firmware + "/check", 403, {})
+                request(firmware + "/install", 403, {"confirmation": "UPDATE", "review": "fake"})
+                assert state["checks"] == state["installs"] == 0 and not state["unexpected_write"]
+        finally:
+            server.shutdown()
+    log = Path("service.log").read_text()
+    assert not any(value in log for value in PRIVATE_VALUES)
+    print("PASS: pinned HTTP telemetry, redaction, no redirects, private persistence and no writes")
+
+
 def runner_ip():
     # UI connections must be private LAN addresses. Use only an interface assigned to
     # this runner (e.g. its Docker bridge), never an external OPNsense instance.
@@ -430,3 +507,4 @@ with tempfile.TemporaryDirectory() as folder:
                 run(f"https://{ip}:{server.server_port}")
             finally:
                 server.shutdown()
+    exercise_http(private_ip)
