@@ -52,9 +52,9 @@ expected=$(awk 'NR==1 {print $1}' "$work/checksum")
 [[ $expected =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Invalid release checksum"; exit 1; }
 actual=$(sha256sum "$work/hostable-linux-amd64" | awk '{print $1}')
 [[ $expected == "$actual" ]] || { echo "Release checksum mismatch"; exit 1; }
-curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' "$base/hostable-linux-amd64.sigstore.json" -o "$work/provenance"
-[[ $(wc -c < "$work/provenance") -le 4194304 ]] || { echo "Release provenance exceeds 4 MiB"; exit 1; }
-gh attestation verify "$work/hostable-linux-amd64" --bundle "$work/provenance" \
+curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' "$base/hostable-linux-amd64.sigstore.json" -o "$work/provenance.json"
+[[ $(wc -c < "$work/provenance.json") -le 4194304 ]] || { echo "Release provenance exceeds 4 MiB"; exit 1; }
+gh attestation verify "$work/hostable-linux-amd64" --bundle "$work/provenance.json" \
   --repo tim2zg/hostable --hostname github.com \
   --cert-identity-regex '^https://github\.com/tim2zg/hostable/\.github/workflows/release\.yml@refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$' \
   --cert-oidc-issuer https://token.actions.githubusercontent.com \

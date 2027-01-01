@@ -92,6 +92,21 @@ jobs:
           cp -- "$BUNDLE_PATH" hostable-linux-amd64.sigstore.json
           gh attestation verify hostable-linux-amd64 --bundle hostable-linux-amd64.sigstore.json --repo tim2zg/hostable --signer-workflow tim2zg/hostable/.github/workflows/release.yml --deny-self-hosted-runners
 
+      - name: Verify the signed artifact with the dashboard updater
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, shutil, tempfile
+          from scripts.update_manager import verify_artifact
+          with tempfile.TemporaryDirectory() as folder:
+              stage = Path(folder)
+              for suffix, name in [('', 'candidate'), ('.sha256', 'checksum'), ('.sigstore.json', 'provenance.json')]:
+                  shutil.copyfile('hostable-linux-amd64' + suffix, stage / name)
+              verify_artifact(stage, os.environ['BUILD_VERSION'])
+          PY
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:

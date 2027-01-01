@@ -66,7 +66,7 @@ def download(url, target, limit):
     target.chmod(0o600)
 
 
-def verify_candidate(stage, version):
+def verify_artifact(stage, version):
     binary = stage / 'candidate'
     checksum = (stage / 'checksum').read_text(encoding='utf-8').strip().split()
     if len(checksum) != 2 or not re.fullmatch(r'[a-fA-F0-9]{64}', checksum[0]) or checksum[1] != 'hostable-linux-amd64':
@@ -83,7 +83,7 @@ def verify_candidate(stage, version):
         raise ValueError('Release must be a Linux x86-64 ELF binary')
     # Verify the exact artifact against GitHub's Sigstore trust and our release
     # workflow identity before granting execution permission.
-    bundle = stage / 'provenance'
+    bundle = stage / 'provenance.json'
     if not bundle.is_file() or not 0 < bundle.stat().st_size <= 4 * 1024 * 1024:
         raise ValueError('A bounded release provenance bundle is required')
     identity = r'^https://github\.com/tim2zg/hostable/\.github/workflows/release\.yml@refs/(heads/main|tags/' + re.escape(version) + r')$'
@@ -101,6 +101,11 @@ def verify_candidate(stage, version):
         raise ValueError('A current GitHub CLI is required to verify release provenance') from exc
     if attested.returncode:
         raise ValueError('Release provenance verification failed; candidate was not executed')
+
+
+def verify_candidate(stage, version):
+    verify_artifact(stage, version)
+    binary = stage / 'candidate'
     binary.chmod(0o700)
     result = subprocess.run([str(binary), '--version'], capture_output=True, text=True, timeout=10)
     if result.returncode or result.stdout.strip() != 'hostable ' + version:
@@ -258,7 +263,7 @@ def main():
             raise RuntimeError('Insufficient space to stage and retain a manager release')
         download(request['checksum_url'], stage / 'checksum', 4096)
         download(request['binary_url'], stage / 'candidate', LIMIT)
-        download(request['provenance_url'], stage / 'provenance', 4 * 1024 * 1024)
+        download(request['provenance_url'], stage / 'provenance.json', 4 * 1024 * 1024)
         verify_candidate(stage, request['version'])
     elif args.action == 'recover':
         recover(root, stage, request)

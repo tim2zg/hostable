@@ -30,7 +30,7 @@ class UpdateWorker(unittest.TestCase):
         self.installed = Path(self.temporary.name).resolve() / 'installed-binary'
         self.installed.write_bytes(b'previous manager')
         (self.stage / 'candidate').write_bytes(b'new manager')
-        (self.stage / 'provenance').write_text('{}',encoding='utf-8')
+        (self.stage / 'provenance.json').write_text('{}',encoding='utf-8')
         (self.root / 'metadata.db').write_bytes(b'previous metadata')
         (self.root / '.env').write_bytes(b'previous configuration')
         (self.root / 'admin-token').write_bytes(b'fixture token')
@@ -74,6 +74,7 @@ class UpdateWorker(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[:3], ['gh','attestation','verify'])
             self.assertIn('--deny-self-hosted-runners', command)
+            self.assertEqual(Path(command[command.index('--bundle') + 1]).name, 'provenance.json')
             # gh rejects simultaneous --signer-workflow and --cert-identity-regex.
             self.assertNotIn('--signer-workflow', command)
             self.assertEqual(command[command.index('--repo') + 1], 'tim2zg/hostable')
@@ -85,7 +86,7 @@ class UpdateWorker(unittest.TestCase):
                 self.assertNotRegex(path + invalid, rule)
             self.assertNotRegex(path.replace('release.yml', 'other.yml') + 'heads/main', rule)
             self.assertNotRegex(path.replace('tim2zg', 'other') + 'heads/main', rule)
-        (self.stage / 'provenance').unlink()
+        (self.stage / 'provenance.json').unlink()
         with patch.object(worker.subprocess, 'run') as run:
             with self.assertRaisesRegex(ValueError, 'provenance'):
                 worker.verify_candidate(self.stage, 'v1.5.20')
