@@ -7,6 +7,7 @@
   import GuestHistory from './GuestHistory.svelte';
   import GuestSnapshots from './GuestSnapshots.svelte';
   import GuestConsole from './GuestConsole.svelte';
+  import GuestPower from './GuestPower.svelte';
 
   type Action = 'start' | 'stop' | 'restart';
   type Tab = 'resources' | 'snapshots' | 'console';
@@ -52,12 +53,16 @@
 
   $: all = $stats?.guests ?? [];
   $: guest = all.find(g => g.vmid === vmid);
+  $: limited = $readOnly && guest?.canPower === true && !guest.template;
+  $: powerCount = $readOnly ? all.filter(g => g.canPower === true && !g.template).length : 0;
   $: controlAvailable = !$readOnly && !$statsError && !busy && !mutating;
   $: canConsole = guest && guest.type === 'lxc' && status(guest) === 'running' && !$readOnly && !$statsError;
   $: if (tab === 'console' && !canConsole) tab = 'resources';
   $: terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
   $: scope = all.filter(g => {
-    if (kind === 'hostable' ? !tags(g).includes('hostable') : kind !== 'all' && kind !== g.type) return false;
+    if (kind === 'power') {
+      if (!$readOnly || g.canPower !== true || g.template) return false;
+    } else if (kind === 'hostable' ? !tags(g).includes('hostable') : kind !== 'all' && kind !== g.type) return false;
     if (!terms.length) return true;
     const text = [g.name, '#' + g.vmid, g.node, g.tags, label(g), status(g)].join(' ').toLowerCase();
     return terms.every(term => text.includes(term));
@@ -131,6 +136,8 @@
       </button>
       {#if !vmid}
         <a class="primary" href="#converter"><Icon name="plus" size={16} /> New container</a>
+      {:else if guest && limited}
+        {#key guest.vmid}<GuestPower {guest} disabled={!!busy || mutating} />{/key}
       {:else if guest && guest.type === 'lxc' && !guest.template && !$readOnly}
         {#if guest.status === 'running'}
           <button class="secondary" disabled={!controlAvailable} on:click={() => guest && power(guest, 'restart')}>Restart</button>
@@ -177,12 +184,30 @@
           </div>
         {/each}
       </section>
-      {#if !lxc}
+      {@const transfers = [
+        {label: 'Network in', value: guest.netin}, {label: 'Network out', value: guest.netout},
+        {label: 'Disk read', value: guest.diskread}, {label: 'Disk written', value: guest.diskwrite}
+      ]}
+      {#if running && transfers.some(t => t.value != null)}
+        <section class="transfers" aria-label="Guest I/O counters">
+          <h2>Transfer totals</h2>
+          <dl>
+            {#each transfers as counter}
+              <div><dt>{counter.label}</dt><dd>{bytes(counter.value ?? null)}</dd></div>
+            {/each}
+          </dl>
+        </section>
+      {/if}
+      {#if limited}
+        <div class="notice"><Icon name="shield" size={16} />
+          <span>Limited power access. Only start and graceful shutdown are enabled for this guest. <a href="#settings">View access</a></span>
+        </div>
+      {:else if !lxc}
         <div class="notice"><Icon name="server" size={16} />Manage {guest.template ? 'templates' : 'virtual machines'} in Proxmox. Hostable shows their current resource use.</div>
-      {:else}
-        {#if $readOnly}
-          <div class="notice"><Icon name="settings" size={16} />Proxmox is read-only. Power controls, console access and snapshot changes are unavailable.</div>
-        {/if}
+      {:else if $readOnly}
+        <div class="notice"><Icon name="settings" size={16} />This guest is read-only. Power controls, console access and snapshot changes are unavailable.</div>
+      {/if}
+      {#if lxc}
         <div class="panel detail">
           <div class="tabs" role="group" aria-label="Guest details">
             <button aria-pressed={tab === 'resources'} disabled={!!busy} on:click={() => tab = 'resources'}><Icon name="activity" size={15} />History</button>
@@ -220,6 +245,7 @@
         <option value="lxc">Containers</option>
         <option value="qemu">Virtual machines</option>
         <option value="hostable">Hostable tag</option>
+        {#if powerCount || kind === 'power'}<option value="power">Power access ({powerCount})</option>{/if}
       </select>
       <select bind:value={sort} aria-label="Sort guests">
         <option value="id">Sort by ID</option>
@@ -248,7 +274,7 @@
             <span class="symbol"><Icon name={g.type === 'qemu' ? 'server' : 'box'} size={18} /></span>
             <div>
               <strong title={g.name}>{g.name || label(g) + ' ' + g.vmid}</strong>
-              <span>{label(g)} {g.vmid} · {g.node}</span>
+              <span>{label(g)} {g.vmid} · {g.node}{#if $readOnly && g.canPower === true && !g.template} <b> · Power</b>{/if}</span>
             </div>
           </div>
           <span class="status" class:running>{status(g)}</span>
@@ -296,6 +322,11 @@
   button.stop { color: var(--danger); }
   .notice { margin-bottom: 18px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
   .notice.error { color: var(--warn); }
+  .identity b { font-weight: 500; color: var(--accent); }
+  .transfers { display: flex; align-items: center; gap: 24px; margin: 0 0 18px; padding: 0 0 18px; border-bottom: 1px solid var(--line); }
+  .transfers h2, dd { font-size: 13px; font-weight: 550; }
+  dl { flex: 1; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
+  dt { font-size: 12px; color: var(--muted); margin-bottom: 3px; }
   .panel { background: var(--panel); border: 1px solid var(--line); padding: 0; margin: 0; overflow: hidden; border-radius: 12px; }
   .tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; margin-bottom: 18px; }
   .search { display: block; position: relative; }
@@ -347,6 +378,8 @@
     .resources > div { padding: 16px; }
   }
   @container (max-width: 660px) {
+    .transfers { display: grid; gap: 12px; }
+    dl { grid-template-columns: repeat(2,minmax(0,1fr)); }
     .tools { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .search { grid-column: 1 / -1; }
     .tools select { padding-inline: 8px; }

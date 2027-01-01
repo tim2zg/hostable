@@ -10,7 +10,9 @@ Open **Overview** to see current node capacity, a one-hour trend where available
 
 **Docker to LXC** accepts a Linux image reference or a Docker pull command. Use **Quick preview** to check the resolved image and placement, then adjust CPU, memory, networking and persistent volumes before deploying. **Settings** saves preferred storage pools and network bridge in this browser. Existing deployment drafts keep their own selections.
 
-For an audit-only Proxmox token, set `HOSTABLE_PVE_READ_ONLY=true` in the manager environment and restart the manager. Hostable then shows read-only access and suppresses Proxmox write controls. Proxmox token permissions enforce the restriction. The flag does not grant or revoke permissions or control separate OPNsense and SecureWeb credentials.
+For an audit-only Proxmox token, set `HOSTABLE_PVE_READ_ONLY=true` in the manager environment and restart the manager. Keep Proxmox ACLs as the enforcement boundary. The manager can optionally expose [confirmed start and graceful shutdown for specific guests](docs/GUEST-POWER.md). Proxmox access is independent of OPNsense and SecureWeb credentials.
+
+The overview shows node resource history, network traffic, guest usage, storage pools, recent tasks and the node's cached package updates. Opening this view does not run a package refresh.
 
 **Updates** separates managed applications from the Hostable manager and OPNsense firmware. Existing guests do not automatically become managed applications.
 

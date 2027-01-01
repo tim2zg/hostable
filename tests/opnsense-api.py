@@ -25,6 +25,28 @@ NEW_AUTH = "Basic " + base64.b64encode(f"{NEW_KEY}:{NEW_SECRET}".encode()).decod
 PRIVATE_VALUES = (KEY, SECRET, AUTH, NEW_KEY, NEW_SECRET, NEW_AUTH)
 state = dict(busy=False, progress="done", installs=0, available="update", target="26.1.1",
              denied=False, missing=False, checks=0, redirected=False)
+NETWORK = {
+    "interfaces/overview/interfaces_info/1": [{
+        "description": "LAN", "device": "vtnet0", "status": "up", "addr4": "192.0.2.1/24",
+        "ipv6": [{"ipaddr": "2001:db8::1/64"}], "vlan_tag": 42, "macaddr": "00:00:5e:00:53:01",
+        "statistics": {"bytes received": "1024", "bytes transmitted": 0, "hidden": SECRET},
+        "config": {"password": SECRET}, "private": SECRET,
+    }],
+    "diagnostics/interface/search_arp": [{
+        "ip": "192.0.2.5", "hostname": "printer", "mac": "00:00:5e:00:53:05", "intf": "vtnet0",
+        "intf_description": "LAN", "manufacturer": "Fixture", "expires": 119, "private": SECRET,
+    }],
+    "firewall/filter/search_rule": [{
+        "enabled": "1", "log": "0", "interface": "LAN", "action": "block", "protocol": "TCP",
+        "source_net": "trusted_clients", "source_not": "1", "destination_net": "any",
+        "destination_port": "443", "direction": "in", "alias_meta_source_net": SECRET,
+    }],
+    "firewall/alias/search_item": [{
+        "name": "trusted_clients", "type": "URL", "description": "Test list",
+        "content": f"https://example.invalid/?token={SECRET}", "enabled": "0",
+    }],
+    "core/service/search": [{"name": "dns", "id": "dns/1", "locked": 0, "running": 1, "hidden": SECRET}],
+}
 
 
 class Appliance(BaseHTTPRequestHandler):
@@ -57,6 +79,12 @@ class Appliance(BaseHTTPRequestHandler):
             return self.respond(403, {"error": SECRET})
         if path == 'diagnostics/system/system_resources' and state['missing']:
             return self.respond(403, {"error": SECRET})
+        if path in NETWORK and self.command == 'GET':
+            state.setdefault('network_calls', []).append(path)
+            if state.get('denied_view') == path:
+                return self.respond(403, {"error": SECRET})
+            rows = NETWORK[path] * state.get('copies', 1)
+            return self.respond(200, {"rows": rows, "total": len(rows), "hidden": SECRET})
         if self.command == 'POST':
             if path == 'core/firmware/status':
                 state['checks'] += 1
@@ -95,6 +123,8 @@ def request(path, expected=200, payload=None, auth=True):
     conn.request("GET" if payload is None else "POST", "/api/" + path,
                  None if payload is None else json.dumps(payload), headers)
     res = conn.getresponse()
+    if path.startswith("opnsense/network/") and res.status == 200:
+        assert res.getheader("Cache-Control") == "no-store"
     body = res.read().decode()
     conn.close()
     assert not any(value in body for value in PRIVATE_VALUES), "Unexpected credential exposure"
@@ -197,6 +227,42 @@ def exercise(url):
     print("PASS: major upgrade exclusion, stale plan, single submission, busy, reboot and completion")
 
 
+def exercise_network():
+    prefix = "opnsense/network/"
+    request(prefix + "interfaces", 401, auth=False)
+    request(prefix + "unknown", 404)
+    request(prefix + "rules", 405, payload={})
+    assert not state.get('network_calls')
+    nics = request(prefix + "interfaces")
+    assert nics["total"] == 1 and not nics["truncated"] and nics["at"] > 0
+    assert nics["items"] == [{
+        "name": "LAN", "device": "vtnet0", "status": "up", "ipv4": "192.0.2.1/24",
+        "ipv6": "2001:db8::1/64", "vlan": "42", "mac": "00:00:5e:00:53:01", "rx": 1024, "tx": 0,
+    }]
+    client = request(prefix + "clients")["items"][0]
+    assert client["interface"] == "LAN" and client["vendor"] == "Fixture" and client["expires"] == "119 s"
+    rule = request(prefix + "rules")["items"][0]
+    assert rule["source"] == "! trusted_clients" and rule["destination_port"] == "443"
+    assert rule["enabled"] is True and rule["log"] is False
+    alias = request(prefix + "aliases")["items"][0]
+    assert alias["enabled"] is False and "content" not in alias
+    service = request(prefix + "services")["items"][0]
+    assert service["locked"] is False and service["running"] is True
+    assert state['network_calls'] == list(NETWORK)
+    state['denied_view'] = "firewall/filter/search_rule"
+    request(prefix + "rules", 502)
+    state['copies'] = 501
+    clients = request(prefix + "clients")
+    assert clients["truncated"] and clients["total"] == 501 and len(clients["items"]) == 500
+    state.update(denied_view=None, copies=0)
+    assert request(prefix + "rules")["items"] == []
+    state.update(copies=1, bad_shape=True)
+    request(prefix + "clients", 502)
+    state['bad_shape'] = False
+    assert not state['unexpected_write'] and state['checks'] == state['installs'] == 0
+    print("PASS: on-demand read-only network views, projection, limits and independent access checks")
+
+
 def exercise_setup(url):
     save = "opnsense/connection"
     test = save + "/test"
@@ -209,6 +275,7 @@ def exercise_setup(url):
     draft = dict(url=url, key=KEY, secret=SECRET, ca_pem=Path("ca.pem").read_text(), replace=False)
     with manager():
         assert not request(dashboard)["configured"]
+        request("opnsense/network/interfaces", 409)
         for route in (test, save):
             request(route, 401, draft, auth=False)
         for bad in (
@@ -245,6 +312,8 @@ def exercise_setup(url):
         assert connected["configured"] and not connected["missing"] and not connected["allow_updates"]
         assert config.stat().st_mode & 0o777 == 0o600
         original = config.read_bytes()
+        exercise_network()
+        assert config.read_bytes() == original
         assert request(dashboard)["name"] == "edge.test"
         assert not request(firmware)["allow_updates"]
         request(install, 403, {"confirmation": "UPDATE", "review": "fake"})

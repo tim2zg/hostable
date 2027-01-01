@@ -1,5 +1,6 @@
 //! One firewall, with private, verified HTTPS configuration from the administrator UI.
 mod connection;
+mod network;
 use crate::{AppState, RequireAuth, runtime};
 use axum::{
     Extension, Json, Router,
@@ -82,6 +83,7 @@ struct Integration {
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/dashboard", get(dashboard))
+        .route("/network/{view}", get(network::list))
         .route("/connection/test", post(connection::test))
         .route("/connection", post(connection::save))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))

@@ -18,6 +18,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber;
 
+mod activity;
 pub mod ansible;
 mod converter;
 mod databases;
@@ -31,6 +32,7 @@ mod notifications;
 mod oci;
 mod omada;
 mod opnsense;
+mod power;
 mod proxmox;
 mod recipes;
 mod recovery;
@@ -280,6 +282,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/api/health", get(health_check))
                 .route("/api/ready", get(readiness))
                 .route("/api/stats", get(get_stats))
+                .route("/api/node/activity", get(activity::overview).layer(axum::Extension(Arc::new(activity::Cache::default()))))
+                .route("/api/guests/{vmid}/power", post(power::change))
                 .route("/api/lxcs", get(routes::lxc::get_lxcs))
                 .route(
                     "/api/lxcs/{vmid}/start",
@@ -748,7 +752,8 @@ async fn static_handler(uri: axum::http::Uri) -> axum::response::Response {
 
 // This setting describes the configured token to the UI. Proxmox enforces its ACLs.
 fn pve_read_only() -> bool {
-    env::var("HOSTABLE_PVE_READ_ONLY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    env::var_os("HOSTABLE_POWER_GUESTS").is_some()
+        || env::var("HOSTABLE_PVE_READ_ONLY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
 async fn verify_token(_auth: RequireAuth, State(state): State<Arc<AppState>>) -> Json<Value> {

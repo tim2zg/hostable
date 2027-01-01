@@ -5,9 +5,22 @@
   import Icon from './Icon.svelte';
   import Sparkline from './Sparkline.svelte';
   import OpnDashboard from './OpnDashboard.svelte';
+  import NodeTrends,{type Sample} from './NodeTrends.svelte';
 
   type Metric = 'cpu' | 'mem' | 'disk';
-  type Point = {time:number; cpu?:number; memused?:number; memtotal?:number; rootused?:number; roottotal?:number};
+  type Rank = Metric | 'netin' | 'netout' | 'diskread' | 'diskwrite';
+  type Task = {type:string; vmid?:number|null; starttime:number; endtime?:number|null; status?:string|null};
+  type Activity = {data: Task[]|null; updates:{name:string;current:string|null;version:string}[]|null; pveVersion:string|null};
+  const taskName: Record<string,string> = {
+    vzstart:'Start container',vzstop:'Stop container',vzcreate:'Create container',vzdestroy:'Remove container',
+    vzshutdown:'Shut down container',vzreboot:'Reboot container',vzdump:'Backup',vzrestore:'Restore container',
+    qmstart:'Start VM',qmstop:'Stop VM',qmshutdown:'Shut down VM',qmreboot:'Reboot VM',qmcreate:'Create VM',
+    qmigrate:'Migrate VM',aptupdate:'Refresh packages',vncshell:'Node shell',vncproxy:'Guest console',
+    spiceproxy:'SPICE console',termproxy:'Terminal',download:'Download',imgcopy:'Copy image'
+  };
+  const taskTime = (t:number)=>new Date(t*1000).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+  const successful = (t:Task)=>t.status==='OK';
+  const pending = (t:Task)=>!t.endtime && (!t.status || t.status==='running');
   const thresholds = {cpu:90, mem:90, disk:85};
   const colors = {cpu:'var(--accent)', mem:'#8dbdff', disk:'#b4a4ff'};
   const names = {cpu:'CPU', mem:'Memory', disk:'Root disk'};
@@ -16,25 +29,30 @@
   function ratio(a?:number|null,b?:number|null) { return a != null && b != null && b>0 ? a*100/b : null; }
   function bytes(n?:number|null) {
     if (n == null) return '—';
-    const unit = n >= 2**40 ? 4 : n >= 2**30 ? 3 : 2;
-    return +(n/1024**unit).toFixed(1) + ' ' + ['','','MiB','GiB','TiB'][unit];
+    const unit = n >= 2**40 ? 4 : n >= 2**30 ? 3 : n >= 2**20 ? 2 : n >= 1024 ? 1 : 0;
+    return +(n/1024**unit).toFixed(1) + ' ' + ['B','KiB','MiB','GiB','TiB'][unit];
   }
   function up(seconds?:number|null) {
     if (seconds == null) return '';
     const h = Math.floor(seconds/3600);
     return h >= 24 ? Math.floor(h/24) + 'd ' + h%24 + 'h' : h + 'h ' + Math.floor(seconds/60)%60 + 'm';
   }
-  function measure(row: Guest,key: Metric) {
+  function measure(row: Guest,key: Rank) {
     if (row.status !== 'running') return null;
+    if (key !== 'cpu' && key !== 'mem' && key !== 'disk') return row[key] ?? null;
     return key === 'cpu' ? ratio(row.cpu,1) : key === 'disk' ? ratio(row.disk,row.maxdisk) : ratio(row.mem,row.maxmem);
   }
-  function detail(row: Guest,key: Metric) {
+  function detail(row: Guest,key: Rank) {
     if (key === 'cpu') return row.maxcpu == null ? '—' : row.maxcpu + ' vCPU';
     if (key === 'disk') return bytes(row.disk) + ' / ' + bytes(row.maxdisk);
-    return bytes(row.mem) + ' / ' + bytes(row.maxmem);
+    if (key==='mem') return bytes(row.mem) + ' / ' + bytes(row.maxmem);
+    return key==='netin' || key==='netout' ? 'Network total' : 'Disk I/O total';
   }
 
-  let points: Point[] = [];
+  let points: Sample[] = [];
+  let activity: Activity|null = null;
+  let showTasks = false;
+  let gateway = 'Checking connection…';
   let historyError = false;
   let manager: {current_version:string; update_available:boolean; checked_at:number; error?:string; latest?:{version:string}} | null = null;
   let appCount: number | null = null;
@@ -42,7 +60,7 @@
   let lastFetch = 0;
   const controller = new AbortController();
   const signal = controller.signal;
-  let metric: Metric = 'mem';
+  let metric: Rank = 'mem';
   let type: 'all' | 'lxc' | 'qemu' = 'all';
   let selectedNode = '';
 
@@ -53,8 +71,12 @@
   $: running = guests.filter(g => g.status === 'running');
   $: containers = guests.filter(g => g.type === 'lxc');
   $: vms = guests.filter(g => g.type === 'qemu');
+  $: storage = ($stats?.storage ?? []).filter(s=>s.node===node?.node)
+    .sort((a,b)=>(ratio(b.used,b.total)??101)-(ratio(a.used,a.total)??101));
+  $: counter = !keys.includes(metric as Metric);
   $: items = guests.filter(g => type === 'all' || g.type === type)
     .sort((a,b) => (measure(b,metric) ?? -1) - (measure(a,metric) ?? -1) || a.vmid - b.vmid);
+  $: ceiling = counter && items.length ? measure(items[0],metric) || 1 : 100;
   $: usage = {cpu:ratio(node?.cpu,1), mem:ratio(node?.mem,node?.maxmem), disk:ratio(node?.disk,node?.maxdisk)};
   $: series = {
     cpu:points.map(p => ratio(p.cpu,1)),
@@ -81,9 +103,15 @@
     lastFetch = Date.now();
     await Promise.all([
       apiGet('/node/rrddata',signal).then(r => {
-        points = Array.isArray(r.data) ? r.data.filter((p: Point) => Number.isFinite(p.time)).slice(-61) : [];
+        points = Array.isArray(r.data) ? r.data.filter((p: Sample) => Number.isFinite(p.time)).slice(-61) : [];
         historyError = !points.length;
-      }).catch(() => historyError = true),
+      }).catch(() => {historyError = true;points=[]}),
+      apiGet('/node/activity',signal).then(r=>activity=r).catch(()=>activity=null),
+      apiGet('/secureweb/status',signal).then(r=>{
+        gateway = r.configured===false ? 'Connect a gateway' : r.connected ?
+          (r.routes_source==='live' && Array.isArray(r.routes) ? r.routes.length+' active routes' : 'Connected') :
+          r.configured ? 'Disconnected' : 'Status unavailable';
+      }).catch(()=>gateway='Status unavailable'),
       apiGet('/manager/updates',signal).then(r => manager = r).catch(() => manager = null),
       apiGet('/workloads',signal).then(r => appCount = Array.isArray(r) ? r.length : null).catch(() => appCount = null)
     ]);
@@ -143,12 +171,16 @@
   {/each}
 </div>
 {#if historyError && defaultView}<small>Hourly history is unavailable. The gauges show the latest snapshot.</small>{/if}
-<OpnDashboard compact />
+{#if defaultView && node?.status==='online' && !historyError}
+  <NodeTrends {points} {bytes}/>
+{/if}
+<div class="network-link"><OpnDashboard compact /></div>
 
 <div class="columns">
+  <div class="side">
   <section id="guests-by-usage" class="panel inventory">
     <div class="title">
-      <h2>Guests <span>{guests.length}</span></h2>
+      <h2>Guests <span>{running.length} of {guests.length} running</span></h2>
       <a href="#lxc">View all <Icon name="arrow" size={14}/></a>
     </div>
     <div class="options">
@@ -159,8 +191,11 @@
       </div>
       <select aria-label="Rank guests by usage" bind:value={metric}>
         <option value="mem">Memory</option><option value="cpu">CPU</option><option value="disk">Disk</option>
+        <option value="netin">Network in</option><option value="netout">Network out</option>
+        <option value="diskread">Disk read</option><option value="diskwrite">Disk write</option>
       </select>
     </div>
+    {#if counter}<p class="hint">Cumulative bytes per running guest. Bars are relative to the highest total.</p>{/if}
     {#each items.slice(0,8) as guest (guest.vmid)}
       {@const value = measure(guest,metric)}
       <a href={'#lxc/'+guest.vmid} class="row" title={guest.name + ' · ' + guest.status + ' · ' + detail(guest,metric)}>
@@ -168,12 +203,12 @@
           <Icon name={guest.type==='lxc'?'box':'monitor'} size={17}/><i></i>
         </span>
         <span class="who"><strong>{guest.name}</strong>
-          <small>{guest.type==='lxc'?'LXC':'VM'} {guest.vmid} · {guest.status}</small>
+          <small>{guest.type==='lxc'?'LXC':'VM'} {guest.vmid} · {guest.status}{guest.status==='running' && guest.uptime?' · '+up(guest.uptime):''}</small>
         </span>
         <span class="amount">{guest.status==='running' && value!=null ? detail(guest,metric) : '—'}</span>
-        <span class="percent" class:hot={(value??0)>=thresholds[metric]}>
-          {percentage(value)}
-          <span class="bar"><span style:width={Math.min(value??0,100)+'%'}></span></span>
+        <span class="percent" class:hot={!counter && (value??0)>=thresholds[metric as Metric]}>
+          {counter?bytes(value):percentage(value)}
+          <span class="bar"><span style:width={Math.min(100*(value??0)/ceiling,100)+'%'}></span></span>
         </span>
         <Icon name="chevron" size={14}/>
       </a>
@@ -182,8 +217,32 @@
     {/each}
     {#if items.length>8}<a class="all" href="#lxc">Browse all guests <Icon name="arrow" size={14}/></a>{/if}
   </section>
+  {#if defaultView}
+    <section class="panel activity">
+      <div class="title"><h2>Recent Proxmox tasks</h2>
+        {#if (activity?.data?.length??0)>5}<button class="more" on:click={()=>showTasks=!showTasks}>{showTasks?'Show less':'Show more'}</button>{/if}
+      </div>
+      {#each activity?.data?.slice(0,showTasks?25:5)??[] as task}
+        {@const guest=guests.find(g=>g.vmid===task.vmid)}
+        <div class="task">
+          <span>
+            <strong>{taskName[task.type] || task.type}</strong>
+            {#if guest}<a href={'#lxc/'+guest.vmid}>{guest.name} · {guest.vmid}</a>
+            {:else}<small>{task.vmid ? 'Guest '+task.vmid : node?.node}</small>{/if}
+          </span>
+          <small>{taskTime(task.starttime)}</small>
+          <span class:warn={!successful(task) && !pending(task)} class:ok={successful(task)}>
+            {successful(task)?'OK':pending(task)?'Running':task.status?.toLowerCase().startsWith('warn')?'Warning':task.status?'Failed':'Unknown'}
+          </span>
+        </div>
+      {:else}
+        <p class="empty">{activity?.data?'No recent tasks.':loading?'Loading tasks…':'Task history unavailable.'}</p>
+      {/each}
+    </section>
+  {/if}
+  </div>
   <div class="side">
-    <section class="panel">
+    <section class="panel pressure">
       <div class="title"><h2>Needs attention</h2>{#if warnings.length}<span class="count">{warnings.length}</span>{/if}</div>
       {#each warnings.slice(0,5) as issue}
         {#if 'key' in issue}
@@ -200,12 +259,43 @@
     </section>
     <section class="panel links">
       <div class="title"><h2>Maintenance</h2></div>
+      {#if defaultView}
+        <details class="packages">
+          <summary><Icon name="server"/>
+            <span><strong>{activity?.pveVersion?.replace(/^pve-manager\//,'PVE ').split('/')[0] || 'Proxmox VE'}</strong>
+            <small>{activity?.updates ? activity.updates.length+' cached package update'+(activity.updates.length===1?'':'s') : 'Package list unavailable'}</small></span>
+          </summary>
+          <p class="hint">Last package list from Proxmox. Refresh and install from the node’s Updates page.</p>
+          <div class="versions">
+            {#each activity?.updates??[] as pkg}
+              <span><strong>{pkg.name}</strong><small>{pkg.current ? pkg.current+' → ' : 'Available '}{pkg.version}</small></span>
+            {/each}
+          </div>
+        </details>
+      {/if}
       <a href="#workloads/hostable" class="entry"><Icon name="updates"/>
         <span><strong>Hostable</strong><small>{manager?.update_available ? 'Update available' : manager?.current_version || 'Check for updates'}</small></span><Icon name="chevron" size={14}/></a>
       <a href="#workloads/apps" class="entry"><Icon name="box"/>
         <span><strong>Application updates</strong><small>{appCount == null ? 'Review applications' : appCount + ' managed by Hostable'}</small></span><Icon name="chevron" size={14}/></a>
       <a href="#operations" class="entry"><Icon name="activity"/>
         <span><strong>Health & recovery</strong><small>Alerts and backup coverage</small></span><Icon name="chevron" size={14}/></a>
+      <a href="#secureweb" class="entry"><Icon name="shield"/>
+        <span><strong>SecureWeb</strong><small>{gateway}</small></span><Icon name="chevron" size={14}/></a>
+    </section>
+    <section class="panel">
+      <div class="title"><h2>Storage pools <span>{storage.length}</span></h2></div>
+      {#each storage as pool}
+        {@const value=ratio(pool.used,pool.total)}
+        <div class="pool" class:hot={value!=null && value>=85}>
+          <div><strong>{pool.name}</strong><span class:warn={value==null}>{value==null?pool.status:percentage(value)}</span></div>
+          {#if value!=null}<span class="bar"><span style:width={Math.min(100,value)+'%'}></span></span>{/if}
+          <div><small>{pool.type || 'Storage'}{pool.shared?' · shared':''}</small>
+            {#if pool.used!=null && pool.total!=null}<small>{bytes(Math.max(0,pool.total-pool.used))} free of {bytes(pool.total)}</small>{/if}
+          </div>
+        </div>
+      {:else}
+        <p class="empty">No storage reported for this node.</p>
+      {/each}
     </section>
   </div>
 </div>
@@ -234,6 +324,27 @@
   i.filled { background: var(--tone) }
   .columns { grid-template-columns: minmax(0,2fr) minmax(262px,1fr); margin-top: 18px; align-items: start }
   .side { grid-template-columns: minmax(0,1fr) }
+  .network-link { margin-top:16px }
+  .network-link:empty { margin-top:0 }
+  .hint { color:var(--muted); font-size:12px; padding:0 17px 12px }
+  .pool,.task,.packages { padding:11px 17px; border-top:1px solid var(--line); font-size:13px }
+  .pool div,.task,.packages summary { display:flex; align-items:center; justify-content:space-between; gap:9px; flex-wrap:wrap }
+  .pool strong,.task span,.versions span { overflow-wrap:anywhere }
+  .pool .bar { margin:7px 0; height:4px }
+  .task span:first-child { margin-right:auto; display:grid; gap:1px }
+  .task a { font-size:12px }
+  .task span:last-child { min-width:56px; text-align:right }
+  .ok { color:var(--accent) }
+  .warn { color:var(--warn) }
+  .more { font-size:12px; min-height:28px; padding:4px 8px }
+  .packages summary { cursor:pointer; color:var(--muted); justify-content:start; gap:10px }
+  .packages summary::after { content:'+'; margin-left:auto }
+  .packages[open] summary::after { content:'−' }
+  .packages small,.versions span { display:block }
+  .packages .hint { padding:12px 0 0 }
+  .versions { max-height:235px; overflow:auto }
+  .versions span { padding-top:8px }
+  .options { flex-wrap:wrap }
   .panel { padding: 0; overflow: hidden }
   .title { justify-content: space-between; padding: 17px 18px 13px }
   .title h2 { font-size: 16px }
@@ -275,7 +386,13 @@
     .gauge { gap: 1px }
     .options { padding-inline: 10px }
     .tabs button { padding: 4px 7px }
-    .side { grid-template-columns: repeat(auto-fit,minmax(min(290px,100%),1fr)) }
+    .network-link { margin-top:10px }
+    .side { display:contents }
+    .pressure { order:-2 }
+    .inventory { order:-1 }
+    .activity { order:2 }
+    .entry { padding-block:10px }
+    .row { padding-block:9px }
   }
   @media(max-width:540px) {
     .page-head { gap: 8px }

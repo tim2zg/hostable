@@ -7,12 +7,15 @@ export type NodeStats = {
   disk: number | null; maxdisk: number | null;
 };
 export type Guest = NodeStats & {
-  vmid: number; name: string; type: 'qemu' | 'lxc'; template: boolean; tags: string | null;
+  vmid: number; name: string; type: 'qemu' | 'lxc'; template: boolean; tags: string | null; canPower?: boolean;
+  netin?: number | null; netout?: number | null; diskread?: number | null; diskwrite?: number | null;
 };
 type Access = { readOnly?: boolean; defaultNode?: string };
 type Snapshot = Access & {
   cpu: number | null; ram: number | null; disk: number | null;
   activeLxcs: number; activeVms: number; nodes: NodeStats[]; guests: Guest[];
+  storage?: {node: string; name: string; type: string | null; status: string;
+    used: number | null; total: number | null; shared: boolean}[];
 };
 
 export const stats = writable<Snapshot | null>(null);

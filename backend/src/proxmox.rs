@@ -494,6 +494,104 @@ impl ProxmoxClient {
         })
     }
 
+    /// Fixed dashboard routes only. Keep raw Proxmox error pages and task logs out of the UI.
+    pub(crate) async fn overview_data(
+        &self,
+        node: &str,
+        path: &'static str,
+    ) -> Option<serde_json::Value> {
+        if !matches!(path, "tasks?limit=16&source=all" | "apt/update" | "status")
+            || !valid_hostname(node)
+        {
+            return None;
+        }
+        self.client
+            .get(format!("{}/nodes/{node}/{path}", self.base_url))
+            .timeout(std::time::Duration::from_secs(6))
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json::<serde_json::Value>()
+            .await
+            .ok()?
+            .get_mut("data")
+            .map(serde_json::Value::take)
+    }
+
+    pub(crate) async fn power_status(
+        &self,
+        node: &str,
+        kind: &str,
+        vmid: u32,
+    ) -> Option<serde_json::Value> {
+        if !valid_hostname(node) || !matches!(kind, "qemu" | "lxc") {
+            return None;
+        }
+        self.client
+            .get(format!(
+                "{}/nodes/{node}/{kind}/{vmid}/status/current",
+                self.base_url
+            ))
+            .timeout(std::time::Duration::from_secs(8))
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json::<serde_json::Value>()
+            .await
+            .ok()?
+            .get_mut("data")
+            .map(serde_json::Value::take)
+    }
+
+    pub(crate) async fn graceful_power(
+        &self,
+        node: &str,
+        kind: &str,
+        vmid: u32,
+        action: crate::power::Action,
+    ) -> Result<(), String> {
+        use crate::power::Action;
+        if !valid_hostname(node) || !matches!(kind, "qemu" | "lxc") {
+            return Err("Invalid guest".into());
+        }
+        let verb = match action {
+            Action::Start => "start",
+            Action::Shutdown => "shutdown",
+        };
+        let url = format!("{}/nodes/{node}/{kind}/{vmid}/status/{verb}", self.base_url);
+        let mut request = self
+            .client
+            .post(&url)
+            .header("Authorization", self.auth_header());
+        if matches!(action, Action::Shutdown) {
+            request = request.form(&[("timeout", "60"), ("forceStop", "0")]);
+        }
+        let result = request
+            .send()
+            .await
+            .map_err(|_| "Failed to submit power request")?
+            .error_for_status()
+            .map_err(|_| "Power request denied")?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|_| "Invalid power response")?;
+        // A manager cannot poll completion of its own shutdown.
+        if crate::power::own_shutdown(vmid, action) {
+            return result["data"]
+                .as_str()
+                .filter(|s| s.starts_with("UPID:"))
+                .map(|_| ())
+                .ok_or_else(|| "Missing shutdown task".into());
+        }
+        self.wait_response_task(node, result).await
+    }
+
     pub async fn get_cluster_resources(&self) -> Result<serde_json::Value, String> {
         let url = format!("{}/cluster/resources", self.base_url);
         tracing::info!("GET {}", url);
@@ -621,6 +719,9 @@ impl ProxmoxClient {
         node: &str,
         vmid: u32,
     ) -> Result<(String, String), String> {
+        if crate::pve_read_only() {
+            return Err("General Proxmox writes are disabled.".into());
+        }
         let url = format!("{}/nodes/{}/lxc/{}/termproxy", self.base_url, node, vmid);
         tracing::info!("POST {}", url);
 
@@ -690,6 +791,9 @@ impl ProxmoxClient {
     }
 
     pub async fn stop_lxc(&self, node: &str, vmid: u32) -> Result<serde_json::Value, String> {
+        if crate::pve_read_only() {
+            return Err("General Proxmox writes are disabled.".into());
+        }
         let url = format!("{}/nodes/{}/lxc/{}/status/stop", self.base_url, node, vmid);
         tracing::info!("POST {}", url);
         let res = self
@@ -703,6 +807,9 @@ impl ProxmoxClient {
     }
 
     pub async fn start_lxc(&self, node: &str, vmid: u32) -> Result<serde_json::Value, String> {
+        if crate::pve_read_only() {
+            return Err("General Proxmox writes are disabled.".into());
+        }
         let url = format!("{}/nodes/{}/lxc/{}/status/start", self.base_url, node, vmid);
         tracing::info!("POST {}", url);
         let res = self

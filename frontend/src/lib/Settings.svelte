@@ -25,6 +25,7 @@
   let saved = false, saveError = '';
   let pools: Pool[] = [], bridges: string[] = [];
   $: nodes = $stats?.nodes || [];
+  $: powerGuests = $readOnly ? ($stats?.guests || []).filter(g => g.canPower === true && !g.template) : [];
   $: node = $defaultNode || nodes[0]?.node || '';
   let version = '', commit = '', firewall = '', gateway = '';
   let busy = false;
@@ -139,7 +140,7 @@
       <div><strong>Proxmox VE</strong>
         <span>{$statsError ? 'Unavailable' : node ? node + ' · ' + (nodes.find(n => n.node === node)?.status || 'Unknown') : busy ? 'Connecting…' : 'No node found'}</span>
       </div>
-      {#if $readOnly}<span class="locked"><Icon name="lock" size={13} /> Read-only</span>{/if}
+      {#if $readOnly}<span class="locked"><Icon name={powerGuests.length ? 'shield' : 'lock'} size={13} /> {powerGuests.length ? 'Limited power' : 'Read-only'}</span>{/if}
       <Icon name="chevron" size={15} />
     </a>
     <a href="#opnsense">
@@ -164,6 +165,25 @@
       <Icon name="chevron" size={15} />
     </a>
   </section>
+
+  {#if powerGuests.length}
+    <section class="panel scope">
+      <div class="heading">
+        <h2>Guest power access</h2>
+        <span class="muted">{powerGuests.length} {powerGuests.length === 1 ? 'guest' : 'guests'}</span>
+      </div>
+      <p>Start or request a graceful shutdown for these guests. All other Proxmox actions stay read-only.</p>
+      <div class="grid">
+        {#each powerGuests as guest (guest.vmid)}
+          <a href={'#lxc/' + guest.vmid} title={guest.name + ' · ' + guest.status}>
+            <Icon name={guest.type === 'qemu' ? 'monitor' : 'box'} size={15}/>
+            <span><strong>{guest.name}</strong>{guest.type === 'qemu' ? 'VM' : 'LXC'} {guest.vmid} · {guest.node}</span>
+            <Icon name="chevron" size={14}/>
+          </a>
+        {/each}
+      </div>
+    </section>
+  {/if}
 
   <section class="panel storage">
     <div class="heading">
@@ -206,6 +226,18 @@
   .actions .reset { margin-left: auto; background: transparent; color: var(--muted); font-size: 12px; border: 0; padding-inline: 0; }
   .actions .reset:hover, [role=status], .services a:hover, .services a:hover strong { color: var(--accent); }
   .services h2 { margin-bottom: 8px; }
+  .scope { grid-column: 1 / -1; }
+  .scope p { font-size: 13px; color: var(--muted); margin: 6px 0 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr)); gap: 5px 18px; }
+  .scope a { display: flex; align-items: center; gap: 9px; padding: 9px 2px; border-top: 1px solid var(--line);
+    font-size: 12px; color: var(--muted); text-decoration: none; }
+  .scope a:hover, .scope a:hover strong { color: var(--accent); }
+  .scope a span { overflow-wrap: anywhere; min-width: 0; flex: 1; }
+  .scope a strong { display: block; font-size: 13px; overflow-wrap: anywhere; }
+  @media (min-width: 360px) and (max-width: 480px) {
+    .grid { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 5px 14px; }
+    .scope a :global(svg:last-child) { display: none; }
+  }
   .services a { text-decoration: none; flex: 1; gap: 14px; padding: 13px 0; color: var(--muted); }
   .services a + a, .storage-row { border-top: 1px solid var(--line); }
   .services a:last-child, .storage-row:last-child { padding-bottom: 0; }

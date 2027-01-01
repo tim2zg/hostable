@@ -40,6 +40,7 @@
   let menuButton: HTMLButtonElement;
   let sidebar: HTMLElement;
   $: document.title = signedIn ? page.label + ' · Hostable' : 'Hostable';
+  $: limited = $readOnly && $stats?.guests.some(g => g.canPower === true && !g.template);
   $: results = [
     ...pages.map(p => ({id:p.id, icon:p.icon, name:p.label, detail:'Page'})),
     ...($stats?.guests || []).map(g => ({id:'lxc/' + g.vmid, icon:g.type === 'lxc' ? 'box' : 'monitor',
@@ -99,7 +100,7 @@
     searchInput.focus();
   }
   function shortcut(e: KeyboardEvent) {
-    if (!signedIn) return;
+    if (!signedIn || !dialog || (!dialog.open && document.querySelector('dialog[open]'))) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (dialog.open) dialog.close(); else void search();
@@ -170,7 +171,11 @@
         <a class="node" href="#dashboard"><Icon name="server" size={16}/> {$defaultNode || 'Proxmox'}</a>
         <span class="crumb"><Icon name="chevron" size={13} /> {page.label}</span>
         <div class="tools">
-          {#if $readOnly}<a class="access" href="#settings" title="Proxmox actions are limited to read-only access"><Icon name="lock" size={13} /> Read-only</a>{/if}
+          {#if limited}
+            <a class="access limited" href="#settings" title="View guests with start and graceful shutdown access"><Icon name="shield" size={14} /> Limited power</a>
+          {:else if $readOnly}
+            <a class="access" href="#settings" title="Proxmox actions are limited to read-only access"><Icon name="lock" size={13} /> Read-only</a>
+          {/if}
           <button class="search" aria-label="Search guests and pages" on:click={search}><Icon name="search" size={16}/> <span>Find anything</span><kbd>Ctrl K</kbd></button>
         </div>
       </header>
@@ -220,6 +225,7 @@
   .node { font-weight: 550; color: var(--text); overflow: hidden }
   .node:hover,.access:hover { color: var(--accent) }
   .tools { margin-left: auto; gap: 17px }
+  .access.limited { color: var(--accent) }
   .access { font-size: 12px; gap: 6px; white-space: nowrap }
   .search { width: 216px; padding: 6px 7px 6px 10px; justify-content: flex-start; background: var(--panel); color: var(--muted); font-weight: 400; border-color: var(--line); min-height: 32px }
   kbd { font: 11px/1.6 var(--mono); color: var(--muted); margin-left: auto; border: 1px solid #394047; padding-inline: 5px; border-radius: 4px }

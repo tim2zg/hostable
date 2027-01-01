@@ -1167,6 +1167,23 @@ pub async fn mutation_guard(
     s: &Arc<AppState>,
     vmid: u32,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    if crate::pve_read_only() {
+        return Err("This manager does not allow general guest changes.".into());
+    }
+    let guard = guest_operation_guard(s, vmid).await?;
+    let node = s.proxmox.resolve_lxc_node(vmid).await?;
+    let config = s.proxmox.get_lxc_config(&node, vmid).await?;
+    require_managed_config(&config, vmid)?;
+    Ok(guard)
+}
+
+/// Serialize guest actions against deployments and retained rollback revisions.
+/// The caller must separately establish lifecycle authority for the guest.
+pub(crate) async fn guest_operation_guard(
+    s: &Arc<AppState>,
+    vmid: u32,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    let guard = s.ansible.lock_resource(&format!("lxc:{vmid}")).await?;
     for value in db(s)?.list_records("workload").await? {
         let w: Workload = match serde_json::from_value(value) {
             Ok(w) => w,
@@ -1208,10 +1225,7 @@ pub async fn mutation_guard(
             }
         }
     }
-    let node = s.proxmox.resolve_lxc_node(vmid).await?;
-    let config = s.proxmox.get_lxc_config(&node, vmid).await?;
-    require_managed_config(&config, vmid)?;
-    s.ansible.lock_resource(&format!("lxc:{}", vmid)).await
+    Ok(guard)
 }
 pub async fn inspect(
     _auth: RequireAuth,

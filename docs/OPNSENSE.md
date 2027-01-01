@@ -33,6 +33,20 @@ The helper stores the CA path in the same configuration file. Keep the certifica
 - Review the packages and reboot indication. Back up the firewall configuration and arrange independent console access. During your maintenance window, choose **Review installation**, type `UPDATE` and choose **Install firmware**. A network outage can interrupt this page. Hostable submits the update once and polls the remote operation. Verify the result on OPNsense and run a new check after it reconnects.
 - A review is valid for ten minutes, is replaced by a new check, and is lost on manager restart. Package or reboot changes invalidate it. A major upgrade must be handled in the native firmware UI. If status is uncertain after an interruption, inspect OPNsense before requesting another install.
 
+## Explore the network
+
+Once connected, open the tabs on the OPNsense page. Each tab loads on demand. The five network views use read-only GET requests, cap results at 500 items per view and return selected fields. Some OPNsense privileges also permit changes outside Hostable. Grant only the ones you need for the account.
+
+| View | OPNsense permission | Scope |
+| --- | --- | --- |
+| Interfaces | Status → Interfaces | Addresses and interface statistics |
+| Devices | Diagnostics → ARP Table | IPv4 neighbors recently seen by the firewall. This is not a complete inventory of connected clients. |
+| Rules | Firewall → Rules | Rules exposed through the filter API. Rules managed elsewhere may be absent. |
+| Aliases | Firewall → Aliases | Alias metadata without the address lists |
+| Services | Status → Services | Service status |
+
+A denied request on one tab leaves the other views available. Check the [OPNsense API reference](https://docs.opnsense.org/development/api.html) for the installed release. Changes to rules, aliases, interfaces and services remain in the firewall's own admin UI.
+
 ## API and tests
 
 Every endpoint requires the same Hostable bearer token as the other administrator views. Only setup accepts a new address. The manager restricts UI destinations to the private network and fixes the upstream API paths. The client verifies TLS, refuses redirects, and returns selected fields instead of the raw firmware log.
@@ -41,6 +55,7 @@ Every endpoint requires the same Hostable bearer token as the other administrato
 | --- | --- |
 | `POST /api/opnsense/connection/test` | Validate a connection and return available readings without saving |
 | `POST /api/opnsense/connection` | Verify and save a new or replacement connection |
+| `GET /api/opnsense/network/{view}` | Read interfaces, clients, rules, aliases or services |
 | `GET /api/opnsense/dashboard` | Current diagnostics and gateway readings |
 | `GET /api/opnsense/firmware` | Cached package status or active operation phase |
 | `POST /api/opnsense/firmware/check` | Synchronous [firmware status probe](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/controllers/OPNsense/Core/Api/FirmwareController.php) |

@@ -15,6 +15,7 @@ pub struct Overview {
     active_vms: usize,
     nodes: Vec<Resource>,
     guests: Vec<Guest>,
+    storage: Vec<Storage>,
 }
 
 // Keep PVE units on inventory rows: CPU as a fraction, sizes in bytes, uptime in seconds.
@@ -56,6 +57,24 @@ struct Guest {
     r#type: String,
     template: bool,
     tags: Option<String>,
+    #[serde(rename = "canPower")]
+    can_power: bool,
+    netin: Option<u64>,
+    netout: Option<u64>,
+    diskread: Option<u64>,
+    diskwrite: Option<u64>,
+}
+
+// Storage rows can share an underlying filesystem, so keep them separate.
+#[derive(Serialize)]
+struct Storage {
+    node: String,
+    name: String,
+    r#type: Option<String>,
+    status: String,
+    used: Option<u64>,
+    total: Option<u64>,
+    shared: bool,
 }
 
 // Exclude incomplete pairs from both totals. A missing sample isn't zero utilization.
@@ -97,8 +116,30 @@ pub fn overview(
     }
 
     let mut guests = Vec::new();
+    let mut storage = Vec::new();
     let (mut active_lxcs, mut active_vms) = (0, 0);
     for row in rows {
+        if row["type"] == "storage" {
+            let (Some(node), Some(name)) = (row["node"].as_str(), row["storage"].as_str()) else {
+                continue;
+            };
+            let status = if offline.contains(node) {
+                "unknown"
+            } else {
+                row["status"].as_str().unwrap_or("unknown")
+            };
+            let usable = matches!(status, "available" | "active");
+            storage.push(Storage {
+                node: node.to_owned(),
+                name: name.to_owned(),
+                r#type: row["plugintype"].as_str().map(str::to_owned),
+                status: status.to_owned(),
+                used: row["disk"].as_u64().filter(|_| usable),
+                total: row["maxdisk"].as_u64().filter(|v| usable && *v > 0),
+                shared: row["shared"] == 1 || row["shared"] == true,
+            });
+            continue;
+        }
         let Some(kind @ ("lxc" | "qemu")) = row["type"].as_str() else {
             continue;
         };
@@ -130,6 +171,11 @@ pub fn overview(
             r#type: kind.to_owned(),
             template,
             tags: row["tags"].as_str().map(str::to_owned),
+            can_power: read_only && !stale && !template && crate::power::allowed(row),
+            netin: row["netin"].as_u64().filter(|_| status == "running"),
+            netout: row["netout"].as_u64().filter(|_| status == "running"),
+            diskread: row["diskread"].as_u64().filter(|_| status == "running"),
+            diskwrite: row["diskwrite"].as_u64().filter(|_| status == "running"),
         });
     }
 
@@ -157,6 +203,7 @@ pub fn overview(
         active_vms,
         nodes,
         guests,
+        storage,
     })
 }
 
@@ -191,6 +238,32 @@ mod tests {
         assert_eq!(data["cpu"], 40);
         assert_eq!(data["ram"], 25);
         assert!(data["disk"].is_null());
+    }
+
+    #[test]
+    fn keeps_storage_scoped_and_displays_only_live_counters() {
+        let resources = json!({"data":[
+            {"type":"storage","node":"a","storage":"data","plugintype":"lvmthin","shared":1,"status":"available","disk":7,"maxdisk":10,"path":"private"},
+            {"type":"storage","node":"b","storage":"data","status":"available","disk":4,"maxdisk":10},
+            {"type":"storage","node":"a","storage":"cold","status":"unavailable","disk":0,"maxdisk":0},
+            {"type":"node","node":"a","status":"online"},
+            {"type":"node","node":"b","status":"offline"},
+            {"type":"lxc","node":"a","vmid":101,"status":"running","netin":0,"diskwrite":4294967296u64},
+            {"type":"qemu","node":"a","vmid":102,"status":"stopped","netin":5000}
+        ]});
+        let data = serde_json::to_value(overview(&resources, "a", true).unwrap()).unwrap();
+        let pools = &data["storage"];
+        assert_eq!(
+            pools[0],
+            json!({"node":"a","name":"data","type":"lvmthin","shared":true,"status":"available","used":7,"total":10})
+        );
+        assert_eq!(pools[1]["status"], "unknown");
+        assert!(pools[1]["used"].is_null());
+        assert_eq!(pools[2]["status"], "unavailable");
+        assert!(pools[2]["total"].is_null());
+        assert_eq!(data["guests"][0]["netin"], 0);
+        assert_eq!(data["guests"][0]["diskwrite"], 4294967296u64);
+        assert!(data["guests"][1]["netin"].is_null());
     }
 
     #[test]
