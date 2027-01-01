@@ -1,6 +1,7 @@
 <script lang="ts">
   import {onMount, onDestroy} from 'svelte';
   import {apiGet, apiPost, apiPut} from './api';
+  import OpnFirmware from './OpnFirmware.svelte';
   let status:any=null;
   let automatic=false;
   let interval=6;
@@ -66,4 +67,5 @@
       </form>
     {/if}
   </div>
+  <OpnFirmware />
 </section>

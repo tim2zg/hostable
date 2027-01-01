@@ -1,0 +1,80 @@
+name: Hostable OPNsense and Omada
+on:
+  push:
+    branches: [build/opnsense]
+    paths: ['frontend/**', 'backend/**', '.github/workflows/opnsense-manager.yml']
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and smoke test on Alpine 3.23 (amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_COMMIT: ${{ github.sha }}
+      BUILD_VERSION: 1.5.0+opnsense.1
+    steps:
+      - name: Fetch the public source commit without submodules
+        run: |
+          git init -q .
+          git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/tim2zg/hostable.git "$SOURCE_COMMIT"
+          git checkout --detach FETCH_HEAD
+
+      - name: Compile the manager with both integrations using the project Dockerfile
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          docker build --target builder -f backend/Dockerfile \
+            --build-arg HOSTABLE_BUILD_VERSION="$BUILD_VERSION" \
+            --build-arg HOSTABLE_BUILD_COMMIT="$SOURCE_COMMIT" \
+            -t hostable-compiler .
+          container=$(docker create hostable-compiler /bin/true)
+          docker cp "$container:/usr/src/app/backend/target/release/backend" hostable-linux-amd64
+          docker cp "$container:/usr/src/app/frontend/dist" ui-dist
+          docker rm "$container"
+          chmod 755 hostable-linux-amd64
+          sha256sum hostable-linux-amd64 | tee hostable-linux-amd64.sha256
+          grep -rl 'Configure Omada' ui-dist/assets >/dev/null
+          grep -rl 'OPNsense firmware' ui-dist/assets >/dev/null
+
+      - name: Verify version, dashboard and health on Alpine
+        run: |
+          set -euo pipefail
+          docker run --rm -i -e SOURCE_COMMIT -e BUILD_VERSION \
+            -v "$PWD/hostable-linux-amd64:/usr/local/bin/hostable:ro" alpine:3.23 sh -eu <<'ALPINE'
+          apk add --no-cache ca-certificates curl ansible openssh-client-default postgresql17-client \
+            openssl xz libgcc libstdc++ gnupg python3 util-linux bash coreutils
+          test "$(hostable --version)" = "hostable $BUILD_VERSION"
+          mkdir -m 700 /tmp/manager
+          cd /tmp/manager
+          export HOSTABLE_DATA_DIR=$PWD HOSTABLE_BIND=127.0.0.1 PORT=3000 PROXMOX_NODE=fixture
+          export DATABASE_URL="sqlite:///tmp/manager/hostable.db?mode=rwc"
+          hostable start >manager.log 2>&1 &
+          pid=$!
+          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:3000/api/health -o health.json
+          cat health.json
+          python3 -c 'import json, os; h=json.load(open("health.json")); assert h["status"]=="ok" and h["commit"]==os.environ["SOURCE_COMMIT"] and h["version"]==os.environ["BUILD_VERSION"]'
+          curl -fsS http://127.0.0.1:3000/ | grep -qi '<html'
+          test -s admin-token
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/opnsense/dashboard)" = 401
+          for route in dashboard firmware; do
+            printf "Authorization: Bearer %s\n" "$(cat admin-token)" |
+              curl -fsS -H @- "http://127.0.0.1:3000/api/opnsense/$route" |
+              python3 -c 'import sys,json; assert json.load(sys.stdin)=={"configured":False}'
+          done
+          kill "$pid"
+          ALPINE
+          sha256sum -c hostable-linux-amd64.sha256
+          printf 'Source commit %s\nBuild version %s\nGitHub Actions run %s\n' \
+            "$SOURCE_COMMIT" "$BUILD_VERSION" "$GITHUB_RUN_ID" > BUILD.txt
+          echo 'Development artifact. The PostgreSQL restore acceptance check has not passed.' >> BUILD.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hostable-opnsense-manager-amd64
+          if-no-files-found: error
+          path: |
+            hostable-linux-amd64
+            hostable-linux-amd64.sha256
+            BUILD.txt

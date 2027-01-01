@@ -8,6 +8,8 @@ backend/templates
 **/__pycache__
 .pytest_cache
 .env
+**/opnsense.json
+**/apikey*.txt
 **/*.db
 **/admin-token
 **/*.key

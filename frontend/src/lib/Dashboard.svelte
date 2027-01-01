@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
+  import OpnDashboard from './OpnDashboard.svelte';
   import { apiGet } from './api';
   import Chart from 'chart.js/auto';
 
@@ -259,6 +260,7 @@
     <div class="alert-banner">{errorMsg}</div>
   {/if}
 
+  <OpnDashboard compact />
   <div class="stats-grid">
     <div class="flat-card">
       <h3>CPU Usage</h3>

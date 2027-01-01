@@ -223,13 +223,21 @@ pub async fn list(
     _auth: RequireAuth,
     State(s): State<Arc<AppState>>,
 ) -> Result<Json<Value>, Error> {
-    Ok(Json(json!(
-        db(&s)
-            .map_err(api_error)?
-            .list_records("workload")
-            .await
-            .map_err(api_error)?
-    )))
+    let mut rows = db(&s)
+        .map_err(api_error)?
+        .list_records("workload")
+        .await
+        .map_err(api_error)?;
+    for row in &mut rows {
+        if row["active"]["spec"]
+            .as_str()
+            .and_then(|id| request(id).ok())
+            .is_some_and(|p| crate::omada::eligible(&p))
+        {
+            row["omada"] = json!(true);
+        }
+    }
+    Ok(Json(json!(rows)))
 }
 pub async fn get(
     _auth: RequireAuth,
@@ -363,7 +371,7 @@ pub async fn plan(
 pub async fn plan_core(s: Arc<AppState>, id: String, r: PlanRequest) -> Result<Json<Value>, Error> {
     if !matches!(
         r.mode.as_str(),
-        "image" | "recipe" | "rollback" | "refresh_credentials"
+        "image" | "recipe" | "rollback" | "refresh_credentials" | "omada"
     ) {
         return Err(api_error("Invalid update method".into()));
     }
@@ -405,7 +413,7 @@ pub async fn plan_core(s: Arc<AppState>, id: String, r: PlanRequest) -> Result<J
         .map_err(api_error)?;
     let params = request(&w.active.spec).map_err(api_error)?;
     validate_mounts(&config, &params).map_err(api_error)?;
-    if r.mode != "recipe" {
+    if !matches!(r.mode.as_str(), "recipe" | "omada") {
         replacement_config(&config).map_err(api_error)?;
     }
     if params.mountpoints.iter().any(|m| m.host.is_some() && !m.ro) {
@@ -466,10 +474,23 @@ pub async fn plan_core(s: Arc<AppState>, id: String, r: PlanRequest) -> Result<J
             return Err(api_error("An OCI image is required".into()));
         }
         Some(image)
+    } else if r.mode == "omada" {
+        let info = crate::omada::inspect(&s, &w).await.map_err(api_error)?;
+        let target = r
+            .image
+            .ok_or_else(|| api_error("Missing Omada version".into()))?;
+        if info["target"] != target || info["current"] == target {
+            return Err(api_error(
+                "The available Omada release changed. Refresh the application.".into(),
+            ));
+        }
+        Some(target)
     } else {
         None
     };
-    let pinned = if let Some(image) = &image {
+    let pinned = if r.mode == "omada" {
+        None
+    } else if let Some(image) = &image {
         Some(
             crate::oci::OciExtractor::new()
                 .map_err(api_error)?
@@ -515,6 +536,9 @@ pub async fn plan_core(s: Arc<AppState>, id: String, r: PlanRequest) -> Result<J
         .put_record("update_plan", &p.id, &json!(p))
         .await
         .map_err(api_error)?;
+    if p.mode == "omada" {
+        return Ok(Json(json!({"plan":p})));
+    }
     Ok(Json(
         json!({"plan":p,"health":w.health,"update":w.update,"volumes":params.mountpoints,"root_disk":if p.mode=="recipe" {"The update runs in the existing root disk; a pre-update snapshot is retained."} else if p.mode=="rollback" {"Rollback uses the retained previous root disk and transfers the current persistent mounts back to it."} else {"Replacement uses a new root disk. Files outside persistent mounts stay only in the retained old LXC."},"downtime":if p.mode=="recipe" {"The guest stops for its snapshot and restarts before updating. The configured service procedure or an LXC restart activates the update."} else {"Both guests stop during volume/network transfer; the old LXC is retained with onboot disabled."},"rollback":if p.mode=="recipe" {"A failed update stops the guest before restoring its snapshot and checking the original service. The pre-update backup remains available for stateful recovery."} else {"The previous root disk is retained. Moving data back does not undo application schema changes; restore the pre-update backup if required."},"guest_ssh":crate::guest::available(&w.node)}),
     ))
@@ -635,6 +659,21 @@ async fn run_update(s: Arc<AppState>, mut w: Workload, p: UpdatePlan, mut r: Rol
     let result: Result<(), String> = async {
         owned(&s, &w.node, w.active.vmid, &w.active.owner).await?;
         s.ansible.check_cancel(&r.id).await?;
+        if p.mode == "omada" {
+            if !r.source_running || p.backup_storage.is_none() {
+                return Err("Running controller and backup storage required".into());
+            }
+            let target = p.image.as_deref().ok_or("Omada target version missing")?;
+            stage(
+                &s,
+                &mut r,
+                "DOWNLOAD",
+                &format!("Downloading and validating Omada {target} before downtime"),
+            )
+            .await?;
+            crate::omada::command(&s, &w, "stage", target).await?;
+            s.ansible.check_cancel(&r.id).await?;
+        }
         if let Some(storage) = &p.backup_storage {
             stage(
                 &s,
@@ -650,7 +689,49 @@ async fn run_update(s: Arc<AppState>, mut w: Workload, p: UpdatePlan, mut r: Rol
             task(&s, &mut r, response).await?;
         }
         s.ansible.check_cancel(&r.id).await?;
-        if p.mode == "recipe" {
+        if p.mode == "omada" {
+            let target = p.image.as_deref().ok_or("Missing Omada version")?;
+            stage(&s, &mut r, "PAUSE", "Stopping Omada and MongoDB cleanly").await?;
+            crate::omada::command(&s, &w, "pause", target).await?;
+            let snap = format!("hostable_{}", &r.id[r.id.len() - 16..]);
+            r.snapshot = Some(snap.clone());
+            stage(
+                &s,
+                &mut r,
+                "SNAPSHOT",
+                "Saving root disk and controller data for automatic rollback",
+            )
+            .await?;
+            let response = s
+                .proxmox
+                .create_snapshot(
+                    &w.node,
+                    w.active.vmid,
+                    &snap,
+                    "Hostable Omada recovery point",
+                )
+                .await?;
+            task(&s, &mut r, response).await?;
+            s.ansible.check_cancel(&r.id).await?;
+            stage(
+                &s,
+                &mut r,
+                "INSTALL",
+                "Updating the application in place and starting the controller",
+            )
+            .await?;
+            crate::omada::command(&s, &w, "activate", target).await?;
+            stage(
+                &s,
+                &mut r,
+                "HEALTH",
+                "Waiting for the Omada HTTPS API and checking the running version",
+            )
+            .await?;
+            crate::omada::command(&s, &w, "verify", target).await?;
+            w.ip = Some(ready(&s, &w, w.active.vmid).await?);
+            w.update.backup_storage = p.backup_storage.clone();
+        } else if p.mode == "recipe" {
             let snap = format!("hostable_{}", &r.id[r.id.len() - 16..]);
             r.snapshot = Some(snap.clone());
             stage(
@@ -824,6 +905,7 @@ async fn run_update(s: Arc<AppState>, mut w: Workload, p: UpdatePlan, mut r: Rol
         let recovery = undo(&s, &w, &mut r).await;
         match recovery {
             Ok(()) => {
+                w.update = initial.update.clone();
                 w.active = initial.active.clone();
                 w.previous = initial.previous.clone();
                 w.ip = initial.ip.clone();
@@ -855,7 +937,10 @@ async fn undo(s: &Arc<AppState>, w: &Workload, r: &mut Rollout) -> Result<(), St
         save_rollout(s, r).await?;
     }
     owned(s, &w.node, r.source.vmid, &r.source.owner).await?;
-    if r.mode == "recipe" {
+    if r.mode == "omada" && matches!(r.stage.as_str(), "QUEUED" | "DOWNLOAD") {
+        return Ok(());
+    }
+    if matches!(r.mode.as_str(), "recipe" | "omada") {
         if let Some(snap) = &r.snapshot {
             let snapshots = s.proxmox.get_snapshots(&w.node, r.source.vmid).await?;
             if snapshots["data"]
@@ -871,7 +956,20 @@ async fn undo(s: &Arc<AppState>, w: &Workload, r: &mut Rollout) -> Result<(), St
                             .await?,
                     )
                     .await?;
+            } else if r.mode == "omada"
+                && matches!(r.stage.as_str(), "INSTALL" | "HEALTH" | "COMPLETE")
+            {
+                return Err("Omada rollback snapshot missing. Retain the pre-update backup and inspect the guest.".into());
             }
+        }
+        if r.mode == "omada" {
+            if r.source_running {
+                start(s, &w.node, r.source.vmid).await?;
+                crate::omada::command(s, w, "resume", "-").await?;
+                ready(s, w, r.source.vmid).await?;
+            }
+            r.stage = "ROLLED_BACK".into();
+            return save_rollout(s, r).await;
         }
     } else if let Some(target) = r.target.clone() {
         owned(s, &w.node, target.vmid, &target.owner).await?;
@@ -979,7 +1077,7 @@ pub async fn apply_core(s: Arc<AppState>, id: String, r: ApplyRequest) -> Result
     let task_id = s
         .ansible
         .create(
-            if p.mode == "recipe" {
+            if matches!(p.mode.as_str(), "recipe" | "omada") {
                 "shell_update"
             } else if p.mode == "rollback" {
                 "rollback"
@@ -1269,7 +1367,7 @@ pub async fn recover(
                     }
                 }
                 // A crash can occur after guest creation and before the rollout records the assigned ID.
-                if r.target.is_none() && r.mode != "recipe" {
+                if r.target.is_none() && !matches!(r.mode.as_str(), "recipe" | "omada") {
                     if let Ok(p) = request(&id) {
                         if owned(&s, &w.node, p.vmid, &id).await.is_ok() {
                             r.target = Some(Revision {
