@@ -185,6 +185,7 @@ dependencies = [
  "rand 0.10.1",
  "reqwest",
  "rust-embed",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",

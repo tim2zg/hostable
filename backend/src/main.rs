@@ -39,6 +39,7 @@ mod recovery;
 mod routes;
 mod runtime;
 pub mod secureweb;
+mod secureweb_app;
 mod stats;
 mod updates;
 mod workloads;
@@ -336,6 +337,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     get(ansible::ws_task_stream_handler),
                 )
                 .route("/api/secureweb/status", get(secureweb::get_status))
+                .route("/api/secureweb/app", get(secureweb_app::status))
+                .route("/api/secureweb/app/install", post(secureweb_app::install))
                 .route(
                     "/api/secureweb/routes",
                     get(secureweb::get_routes).post(secureweb::add_route),

@@ -191,14 +191,21 @@ impl Appliance {
             .basic_auth(&self.config.key, Some(&self.config.secret))
             .send()
             .await
-            .map_err(|_| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "OPNsense did not respond. Check network access, URL and certificate trust.",
-                )
-            })?;
+            .map_err(connection::transport_error)?;
         match response.status().as_u16() {
             200..=299 => (),
+            300..=399 => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "The firewall returned a redirect. Enter its final HTTPS address and Web GUI port. Hostable will not forward credentials to another address.",
+                ));
+            }
+            404 | 405 => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "The HTTPS server answered but the OPNsense API route is unavailable. Check the Web GUI address, port and firewall version.",
+                ));
+            }
             401 | 403 => {
                 return Err((
                     StatusCode::BAD_GATEWAY,
@@ -207,14 +214,36 @@ impl Appliance {
             }
             _ => return Err(INVALID),
         }
+        let web_page = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("text/html")
+            });
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| INVALID)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(connection::transport_error)?
+        {
             if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
                 return Err(INVALID);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            if web_page {
+                (StatusCode::BAD_GATEWAY,
+                    "The HTTPS server returned a web page instead of OPNsense API data. Check the Web GUI address and whether a proxy is intercepting API requests.")
+            } else {
+                INVALID
+            }
+        })?;
         if !body.is_object() {
             return Err(INVALID);
         }
@@ -252,6 +281,16 @@ async fn readings(api: &Appliance, verify: bool) -> Reply {
         api.request("routes/gateway/status", false),
         api.request(STATUS, false)
     );
+    // Preserve the specific failure on a saved connection if every reading failed
+    // for the same reason. Otherwise keep rendering any available sections.
+    if let Err(problem) = &info {
+        if [&time, &resources, &gateways, &firmware]
+            .iter()
+            .all(|r| r.as_ref().err() == Some(problem))
+        {
+            return Err(*problem);
+        }
+    }
     // During setup, verify a firewall-specific response. Never return an upstream error body.
     if verify {
         let valid_system = info

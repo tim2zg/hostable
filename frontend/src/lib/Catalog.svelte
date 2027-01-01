@@ -3,6 +3,7 @@
   import {apiGet,apiPost} from './api';
   import Converter from './Converter.svelte';
   import Icon from './Icon.svelte';
+  import SecureWebApp from './SecureWebApp.svelte';
 
   type Recipe = {
     id:string;version:number;title:string;description:string;image:string;
@@ -23,6 +24,7 @@
   $: matching=recipes.filter(r=>[r.id,r.title,r.image,r.description].some(value=>value.toLowerCase().includes(term)));
   $: showOmada='omada controller alpine linux proxmox template mongodb'.includes(term);
   $: showCustom='custom image docker oci registry'.includes(term);
+  $: showSecureWeb='secureweb secure web native alpine gateway relay database tunnel'.includes(term);
 
   async function refresh(){
     if(loading)return;
@@ -101,6 +103,7 @@
     </label>
   {/if}
   <div class="cards">
+    {#if showSecureWeb}<SecureWebApp />{/if}
     {#if showCustom}
       <article class="panel">
         <div class="kind"><Icon name="convert" size={19}/><span class="eyebrow">Docker · OCI</span></div>
@@ -142,7 +145,7 @@
   </div>
   {#if loading}
     <p class="muted" role="status">Loading recipes…</p>
-  {:else if !showOmada&&!showCustom&&!matching.length}
+  {:else if !showOmada&&!showCustom&&!showSecureWeb&&!matching.length}
     <p class="empty">No recipes match that search. <button on:click={()=>search=''}>Clear search</button></p>
   {/if}
 {/if}

@@ -248,7 +248,7 @@
   <header class="page-head">
     <div>
       <h1>SecureWeb Gateway</h1>
-      <p class="muted">Connect public hostnames to HTTP services on your guests.</p>
+      <p class="muted">Manage routes through the compatibility API. <a href="#workloads/apps">Install or check the native SecureWeb app</a>.</p>
     </div>
     <div class="actions">
       <button class="secondary" disabled={busy} on:click={refresh}>

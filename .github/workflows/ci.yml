@@ -48,6 +48,8 @@ jobs:
       - run: python3 -m unittest discover -s tests -v
       - name: Test guest power permissions and node activity with a local Proxmox fixture
         run: python3 tests/guest-power.py backend/target/debug/backend
+      - name: Verify the private SecureWeb app install and source interlock with a local fixture
+        run: python3 tests/secureweb-app.py backend/target/debug/backend
       - name: Test firewall setup and firmware controls against a disposable HTTPS appliance
         run: python3 tests/opnsense-api.py backend/target/debug/backend
       - run: bash -n install.sh install_in_lxc.sh scripts/backup-manager.sh scripts/restore-manager.sh

@@ -7,6 +7,7 @@
   import OmadaUpdate from './OmadaUpdate.svelte';
   import PortalUpdates from './PortalUpdates.svelte';
   import OpnFirmware from './OpnFirmware.svelte';
+  import SecureWebApp from './SecureWebApp.svelte';
 
   type Revision = { vmid: number; image: string; pinned_image?: string; created_at: number };
   type Policy = {
@@ -229,6 +230,7 @@
     </section>
   {/if}
   {#if showingApps}
+    {#if section === 'apps'}<SecureWebApp />{/if}
     {#if selected}
       <a class="back" href="#workloads/apps"><Icon name="back" size={15} /> All applications</a>
     {/if}
@@ -272,7 +274,7 @@
         </div>
       {:else}
         {#if loaded && !inventoryError}
-          <p class="muted">No managed applications yet. View existing <a href="#lxc">guests</a> or deploy a new application to track its updates here.</p>
+          <p class="muted">No applications tracked for updates yet. View existing <a href="#lxc">guests</a> or <a href="#catalog">deploy an application</a>.</p>
           <div class="actions">
             <a href="#converter">Docker to LXC <Icon name="arrow" size={14} /></a>
             <a href="#catalog/omada">Omada Controller <Icon name="arrow" size={14} /></a>

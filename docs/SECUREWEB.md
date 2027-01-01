@@ -2,6 +2,28 @@
 
 Hostable can give a guest a public hostname when it deploys it and update the route when it replaces that guest. SecureWeb receives traffic for the hostname and forwards it to the guest's HTTP port. The gateway and manager run on the same machine and share a private control credential.
 
+## Install a staged native SecureWeb gateway
+
+The app starts a prepared LXC. The operator handles provisioning, data transfer, upgrades and tunnel routing. The route management integration below is optional and separate.
+
+1. Back up the source gateway's configuration, keys, database and tunnel credentials privately. Prepare a stopped, unprivileged Alpine LXC with the gateway, relay and dependencies. Configure first boot to restore the backup once and reuse the data on later starts. Keep secrets out of shared templates. Disable automatic starts during cutover.
+2. Configure [limited guest power](GUEST-POWER.md) with both exact identities in `HOSTABLE_POWER_GUESTS` as `type: "lxc"`. Keep `HOSTABLE_PVE_READ_ONLY=true` and audit access. Grant only `VM.PowerMgmt` on each guest to the Proxmox user and its privilege-separated token. Restart Hostable after environment changes.
+3. Create `$HOSTABLE_DATA_DIR/secureweb-install.json` as a regular file owned by the Hostable service account, mode `0600`. Replace the example values with your inventory, gateway version and bare HTTPS origin. Generate a fresh marker suffix of 8–128 ASCII letters, digits, underscores or hyphens. Put the entire marker on its own line in the target's Proxmox description.
+
+```json
+{
+  "source": {"vmid": 201, "node": "lab", "name": "old-gateway"},
+  "target": {"vmid": 212, "node": "lab", "name": "new-gateway"},
+  "marker": "hostable-secureweb-REPLACE_WITH_RANDOM_NONCE",
+  "version": "1.2.3",
+  "origin": "https://gateway.example.test"
+}
+```
+
+Stop the source. Both guests must be stopped, unlocked, outside HA and on online nodes. Choose **Updates → Applications → Install SecureWeb**. Submission only confirms that Proxmox accepted the start request. Hostable separately checks for HTTP 200 and the expected `X-Gateway-Version` at `/healthz` over HTTPS without following redirects. For a private CA, set `HOSTABLE_SECUREWEB_APP_CA_CERT` to its PEM file on the manager.
+
+Hostable reserves target starts for the app and blocks source starts while the target is active. Direct Proxmox actions bypass these guards. For rollback, verify the target has stopped before restarting the source to avoid duplicate tunnels.
+
 ## Try it on your machine
 
 Use Linux, macOS, or WSL on a POSIX filesystem with Python 3, Rust 1.88, Node 22.21.1 and npm. On Debian/Ubuntu the native build also needs `build-essential pkg-config libssl-dev liblzma-dev`. Clone the matching feature branches side by side using an account with access to the private SecureWeb repository:

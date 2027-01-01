@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import secrets
+import socket
 import ssl
 import subprocess
 import sys
@@ -115,7 +116,7 @@ class Appliance(BaseHTTPRequestHandler):
     do_GET = do_POST = serve
 
 
-def request(path, expected=200, payload=None, auth=True):
+def request(path, expected=200, payload=None, auth=True, *, message=None):
     conn = HTTPConnection("127.0.0.1", 3100, timeout=15)
     headers = {"Content-Type":"application/json"}
     if auth:
@@ -129,6 +130,8 @@ def request(path, expected=200, payload=None, auth=True):
     conn.close()
     assert not any(value in body for value in PRIVATE_VALUES), "Unexpected credential exposure"
     assert res.status == expected, (path, res.status, expected)
+    if message is not None:
+        assert message in body, (path, "missing diagnostic", message)
     return json.loads(body) if expected == 200 else None
 
 
@@ -172,7 +175,7 @@ def exercise(url):
     configure("https://user@localhost", valid=False)
     configure(url)
     with manager():
-        request(dash, 502)  # untrusted CA
+        request(dash, 502, message="does not trust its certificate issuer")
     cert = ["--ca-cert","ca.pem"]
     configure(url, *cert, valid=False)
     configure(url, *cert, "--replace")
@@ -289,10 +292,24 @@ def exercise_setup(url):
         ):
             request(test, 400, draft | bad)
         request(save, 409, draft | {"replace": True})
-        request(test, 502, {k: v for k, v in draft.items() if k != "ca_pem"})
-        request(save, 502, draft | {"secret": NEW_SECRET})
+        request(test, 502, {k: v for k, v in draft.items() if k != "ca_pem"},
+                message="does not trust its certificate issuer")
+        # A trusted issuer with the wrong SAN requires a different fix.
+        with LocalServer((private_ip, 0), Appliance) as wrong_name:
+            wrong_name.tls = mismatched_tls
+            threading.Thread(target=wrong_name.serve_forever, daemon=True).start()
+            try:
+                request(test, 502, draft | {"url": f"https://{private_ip}:{wrong_name.server_port}"},
+                        message="certificate does not match the URL")
+            finally:
+                wrong_name.shutdown()
+        with socket.socket() as closed_port:
+            closed_port.bind((private_ip, 0))  # reserved, deliberately not listening
+            request(test, 502, draft | {"url": f"https://{private_ip}:{closed_port.getsockname()[1]}"},
+                    message="refused the connection")
+        request(save, 502, draft | {"secret": NEW_SECRET}, message="denied access")
         state["redirect_all"] = True
-        request(test, 502, draft)
+        request(test, 502, draft, message="returned a redirect")
         assert not state["followed"]
         state.update(redirect_all=False, bad_shape=True)
         request(save, 502, draft)
@@ -394,12 +411,17 @@ with tempfile.TemporaryDirectory() as folder:
         "-addext","basicConstraints=critical,CA:TRUE"], check=True, stderr=subprocess.DEVNULL)
     subprocess.run(["openssl","req","-newkey","rsa:2048","-nodes","-keyout","server.key",
         "-out","server.csr","-subj","/CN=localhost"],check=True,stderr=subprocess.DEVNULL)
-    Path("extensions").write_text(f"subjectAltName=IP:127.0.0.1,IP:{private_ip}\nbasicConstraints=CA:FALSE\n")
-    subprocess.run(["openssl","x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key",
-        "-CAcreateserial","-days","1","-out","server.crt","-extfile","extensions"],
-        check=True,stderr=subprocess.DEVNULL)
-    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain("server.crt","server.key")
+    def tls_fixture(san):
+        Path("extensions").write_text(f"subjectAltName={san}\nbasicConstraints=CA:FALSE\n")
+        subprocess.run(["openssl","x509","-req","-in","server.csr","-CA","ca.pem","-CAkey","ca.key",
+            "-CAcreateserial","-days","1","-out","server.crt","-extfile","extensions"],
+            check=True,stderr=subprocess.DEVNULL)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain("server.crt","server.key")
+        return context
+
+    mismatched_tls = tls_fixture("DNS:another-firewall.example.test")
+    ctx = tls_fixture(f"IP:127.0.0.1,IP:{private_ip}")
     for ip, run in [("127.0.0.1", exercise), (private_ip, exercise_setup)]:
         with LocalServer((ip, 0), Appliance) as server:
             server.tls = ctx

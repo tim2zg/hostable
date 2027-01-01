@@ -1,7 +1,7 @@
 use super::*;
 use axum::extract::rejection::JsonRejection;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use std::net::IpAddr;
+use std::{error::Error as StdError, fmt, io, net::IpAddr};
 
 const BAD_INPUT: Error = (
     StatusCode::BAD_REQUEST,
@@ -36,19 +36,109 @@ fn private(ip: IpAddr) -> bool {
     }
 }
 
+#[derive(Debug)]
+struct ResolutionError(&'static str);
+
+impl fmt::Display for ResolutionError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl StdError for ResolutionError {}
+
+const DNS_FAILED: &str = "Hostable could not resolve the firewall hostname. Check LAN DNS on the manager and use a name listed on the firewall certificate.";
+const DNS_TIMEOUT: &str =
+    "The DNS lookup timed out. Check whether Hostable can reach its LAN DNS server.";
+const UNTRUSTED: &str = "The firewall answered, but Hostable does not trust its certificate issuer. Add the verified public issuer PEM under Private CA certificate. For a self-signed certificate, verify its fingerprint before trusting it.";
+const NAME_MISMATCH: &str = "The firewall certificate does not match the URL. Use a LAN hostname or IP listed in the certificate's Subject Alternative Names, or reissue the Web GUI certificate.";
+const TIMEOUT: &str = "The OPNsense request timed out. Check the route from Hostable to the Web GUI, its HTTPS port and the firewall rules for this manager.";
+
+// Only static messages reach the browser. A raw TLS or HTTP error can contain
+// private certificate details, request URLs or other transport metadata.
+fn diagnostic(mut cause: &(dyn StdError + 'static)) -> Option<&'static str> {
+    use io::ErrorKind;
+    use rustls::CertificateError as Cert;
+
+    loop {
+        if let Some(err) = cause.downcast_ref::<ResolutionError>() {
+            return Some(err.0);
+        }
+        if let Some(err) = cause.downcast_ref::<rustls::Error>() {
+            return Some(match err {
+                rustls::Error::InvalidCertificate(certificate) => match certificate {
+                    Cert::UnknownIssuer => UNTRUSTED,
+                    Cert::NotValidForName | Cert::NotValidForNameContext { .. } => NAME_MISMATCH,
+                    Cert::Expired | Cert::ExpiredContext { .. } => {
+                        "The firewall certificate has expired. Check the manager clock and renew the Web GUI certificate."
+                    }
+                    Cert::NotValidYet | Cert::NotValidYetContext { .. } => {
+                        "The firewall certificate is not valid yet. Check the manager clock and the certificate start date."
+                    }
+                    _ => {
+                        "Hostable rejected the firewall certificate. Check its validity, trust chain and HTTPS server usage."
+                    }
+                },
+                _ => {
+                    "The TLS handshake failed. Check that this is the OPNsense Web GUI HTTPS port and that it supports modern TLS."
+                }
+            });
+        }
+        if let Some(err) = cause.downcast_ref::<io::Error>() {
+            return match err.kind() {
+                ErrorKind::ConnectionRefused => Some(
+                    "The destination refused the connection. Check the OPNsense Web GUI HTTPS port and listening interfaces.",
+                ),
+                ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof => Some(
+                    "The server closed the connection. Check the HTTPS port and whether a proxy is interrupting traffic.",
+                ),
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => Some(
+                    "The manager has no working route to the firewall. Check its gateway, VLAN and routing to the management network.",
+                ),
+                ErrorKind::TimedOut => Some(TIMEOUT),
+                _ => {
+                    // tokio-rustls wraps a rustls::Error inside io::Error. Calling
+                    // io::Error::source() directly can skip that inner error.
+                    cause = err.get_ref()?;
+                    continue;
+                }
+            };
+        }
+        cause = cause.source()?;
+    }
+}
+
+pub(super) fn transport_error(error: reqwest::Error) -> Error {
+    let message = if error.is_timeout() {
+        TIMEOUT
+    } else {
+        diagnostic(&error).unwrap_or(if error.is_connect() {
+            "Hostable could not establish an HTTPS connection. Check the firewall Web GUI address, port and management network."
+        } else {
+            "The OPNsense response was interrupted. Check the Web GUI service and the network connection."
+        })
+    };
+    (StatusCode::BAD_GATEWAY, message)
+}
+
 // Enforce the address policy on the actual connection, including after DNS changes.
 // reqwest bypasses its resolver for IP literals, which are checked separately.
 pub(super) struct LanResolver;
 impl Resolve for LanResolver {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
-            let addrs: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addrs.is_empty() || !addrs.iter().all(|a| private(a.ip())) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    PRIVATE_ONLY,
-                )
-                .into());
+            let addrs: Vec<_> = tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::net::lookup_host((name.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| ResolutionError(DNS_TIMEOUT))?
+            .map_err(|_| ResolutionError(DNS_FAILED))?
+            .collect();
+            if addrs.is_empty() {
+                return Err(ResolutionError(DNS_FAILED).into());
+            }
+            if !addrs.iter().all(|a| private(a.ip())) {
+                return Err(ResolutionError(PRIVATE_ONLY).into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
@@ -171,6 +261,37 @@ async fn connect(service: &Integration, input: Input, persist: bool) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transport_diagnostics_keep_specific_causes_and_redact_details() {
+        assert_eq!(diagnostic(&ResolutionError(DNS_FAILED)), Some(DNS_FAILED));
+        assert_eq!(
+            diagnostic(&ResolutionError(PRIVATE_ONLY)),
+            Some(PRIVATE_ONLY)
+        );
+        assert_eq!(
+            diagnostic(&io::Error::from(io::ErrorKind::TimedOut)),
+            Some(TIMEOUT)
+        );
+        for (cert, expected) in [
+            (rustls::CertificateError::UnknownIssuer, UNTRUSTED),
+            (rustls::CertificateError::NotValidForName, NAME_MISMATCH),
+        ] {
+            let tls = rustls::Error::InvalidCertificate(cert);
+            let nested = io::Error::new(io::ErrorKind::InvalidData, tls);
+            assert_eq!(diagnostic(&io::Error::other(nested)), Some(expected));
+        }
+        assert_ne!(
+            diagnostic(&io::Error::from(io::ErrorKind::HostUnreachable)),
+            diagnostic(&io::Error::from(io::ErrorKind::ConnectionRefused))
+        );
+        let secret = rustls::Error::General("private certificate details".into());
+        assert!(
+            !diagnostic(&secret)
+                .unwrap()
+                .contains("private certificate details")
+        );
+    }
+
     #[test]
     fn setup_is_limited_to_private_lan_origins() {
         for value in [

@@ -89,16 +89,17 @@ pub(crate) fn own_shutdown(vmid: u32, action: Action) -> bool {
             .and_then(|v| v.parse::<u32>().ok())
             == Some(vmid)
 }
-fn safe_state(row: &Value) -> bool {
+pub(crate) fn unlocked(row: &Value) -> bool {
     let unset = |v: &Value| v.is_null() || v == false || v == 0 || v == "0" || v == "";
-    unset(&row["template"])
-        && unset(&row["lock"])
-        && unset(&row["ha"]["managed"])
+    unset(&row["template"]) && unset(&row["lock"]) && unset(&row["ha"]["managed"])
+}
+pub(crate) fn safe_state(row: &Value) -> bool {
+    unlocked(row)
         && matches!(row["status"].as_str(), Some("running" | "stopped"))
         && (!row["qmpstatus"].is_string() || row["qmpstatus"] == row["status"])
 }
 
-fn id(row: &Value) -> Option<u64> {
+pub(crate) fn id(row: &Value) -> Option<u64> {
     row["vmid"]
         .as_u64()
         .or_else(|| row["vmid"].as_str()?.parse().ok())
@@ -111,6 +112,11 @@ fn matches_row(g: &Guest, row: &Value) -> bool {
         && safe_state(row)
 }
 pub(crate) fn allowed(row: &Value) -> bool {
+    in_scope(row)
+        && (row["status"] != "stopped"
+            || id(row).is_some_and(|v| crate::secureweb_app::direct_start_visible(v as u32)))
+}
+pub(crate) fn in_scope(row: &Value) -> bool {
     GUESTS.iter().any(|g| matches_row(g, row))
 }
 
@@ -129,7 +135,12 @@ pub(crate) async fn change(
             g.vmid == vmid && g.node == req.node && g.r#type == req.r#type && g.name == req.name
         })
         .ok_or(DENIED)?;
-    let _guard = crate::workloads::guest_operation_guard(&s, vmid)
+    let secureweb_guard = if matches!(req.action, Action::Start) {
+        crate::secureweb_app::start_guard(&s, vmid).await?
+    } else {
+        None
+    };
+    let guest_guard = crate::workloads::guest_operation_guard(&s, vmid)
         .await
         .map_err(|_| {
             (
@@ -170,12 +181,23 @@ pub(crate) async fn change(
 
     // Do not retry a submission on transport failure, or escalate a shutdown to stop.
     tracing::info!(vmid, action=?req.action, "Submitting scoped guest power action");
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(100),
-        s.proxmox
-            .graceful_power(&g.node, &g.r#type, vmid, req.action),
-    )
-    .await;
+    // A client disconnect must not release the migration lock while the
+    // original gateway is starting. Ordinary guest operations stay inline.
+    let paired = secureweb_guard.is_some();
+    let action = req.action;
+    let submit = async move {
+        let _guards = (secureweb_guard, guest_guard);
+        tokio::time::timeout(
+            Duration::from_secs(100),
+            s.proxmox.graceful_power(&g.node, &g.r#type, vmid, action),
+        )
+        .await
+    };
+    let outcome = if paired {
+        tokio::spawn(submit).await.map_err(|_| UNKNOWN)?
+    } else {
+        submit.await
+    };
     if !matches!(outcome, Ok(Ok(()))) {
         tracing::warn!(vmid,action=?req.action,"Guest power task did not confirm success");
         return Err(UNKNOWN);
